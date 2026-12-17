@@ -24,6 +24,7 @@
 #include "port/heap_routing.h"
 #include "port/port.h"
 #include "revolution/os.h"
+extern "C" void port_prof_thread(const char*) __attribute__((weak));
 
 extern "C" {
 OSThread* __OSCurrentThread;
@@ -160,6 +161,7 @@ static bool sInIrq = false;       // running interrupt handlers
 static std::atomic<u32> sPendingIrq{0};
 static std::mutex sIdleMutex;
 static std::condition_variable sIdleCv;
+static int sIdleWaiters = 0;  // guarded by sIdleMutex
 static PortIrqHandler sIrqHandlers[PORT_IRQ_COUNT];
 
 extern "C" void port_irq_set_handler(int irq, PortIrqHandler handler) { sIrqHandlers[irq] = handler; }
@@ -167,7 +169,9 @@ extern "C" void port_irq_set_handler(int irq, PortIrqHandler handler) { sIrqHand
 extern "C" void port_irq_raise(int irq) {
     sPendingIrq.fetch_or(1u << irq);
     std::lock_guard<std::mutex> lk(sIdleMutex);
-    sIdleCv.notify_all();
+    // Only when the CPU idles waiting for one: a wake on every raise was
+    // ~2-4% of the game thread (galaxy40 profile).
+    if (sIdleWaiters) sIdleCv.notify_all();
 }
 
 static void runIrqHandlers() {
@@ -298,6 +302,11 @@ static void switchTo(OSThread* next, bool callerExiting) {
 static void* hostThreadMain(void* arg) {
     OSThread* self = (OSThread*)arg;
     tlsSelf = self;
+    {
+        char name[16];  // "wii-p<priority>" in top -H (the game's own threads share one CPU token)
+        snprintf(name, sizeof(name), "wii-p%d", (int)self->priority);
+        pthread_setname_np(pthread_self(), name);
+    }
     HostThread* h = hostOf(self);
     h->pt = pthread_self();
     h->hasPt = true;
@@ -318,7 +327,9 @@ static void idleUntilRunnable() {
     while (RunQueueBits == 0) {
         {
             std::unique_lock<std::mutex> lk(sIdleMutex);
+            sIdleWaiters++;
             sIdleCv.wait(lk, [] { return sPendingIrq.load() != 0; });
+            sIdleWaiters--;
         }
         runIrqHandlers();
     }
@@ -830,6 +841,17 @@ static void btSignal(int) {
     sBtDone.store(1);
 }
 
+// The host thread that holds the emulated CPU; 0 if there is none to ask.
+// No lock: the report comes when that thread no longer lets go.
+extern "C" int port_cpu_owner(pthread_t* out) {
+    for (int i = 0; i < kMaxThreads; i++)
+        if (sHostOwner[i] && sHostOwner[i] == sCpuOwner && sHost[i].hasPt) {
+            *out = sHost[i].pt;
+            return 1;
+        }
+    return 0;
+}
+
 extern "C" void port_debug_dump_threads(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -874,6 +896,8 @@ extern "C" void port_debug_dump_threads(void) {
 static void (*sBootEntry)(void);
 
 static void* defaultThreadMain(void*) {
+    pthread_setname_np(pthread_self(), "game");
+    if (port_prof_thread) port_prof_thread("game");
     OSThread* thread = &DefaultThread;
     tlsSelf = thread;
     hostOf(thread)->pt = pthread_self();

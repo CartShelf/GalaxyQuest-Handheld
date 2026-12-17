@@ -1,6 +1,8 @@
 #include "JSystem/JAudio2/JASSeqCtrl.hpp"
 #include "JSystem/JAudio2/JASTrack.hpp"
 
+extern "C" void port_log(const char* fmt, ...);
+
 JASSeqParser JASSeqCtrl::sDefaultParser = JASSeqParser();
 
 JASSeqCtrl::JASSeqCtrl() {
@@ -50,7 +52,15 @@ int JASSeqCtrl::tickProc(JASTrack* track) {
         mTimer--;
     checkIntr();
 
+    // PORT: a sequence that never waits held the whole game forever; it ends instead.
+    u32 parsed = 0;
     while ((!mTimer || mCursorSwap) && !_51) {
+        if (++parsed > 200000) {
+            const u8* at = mReader.mSeqCursor;
+            port_log("audio guard: sequence %p runs without a wait at +%#lx (timer %u, return %p), track %p ended", (void*)mReader.mSeqBuff,
+                     (unsigned long)(at - (const u8*)mReader.mSeqBuff), (unsigned)mTimer, (void*)mCursorSwap, (void*)track);
+            return -1;
+        }
         if (mParser->parse(track) < 0)
             return -1;
     }

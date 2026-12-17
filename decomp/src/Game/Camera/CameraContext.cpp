@@ -44,7 +44,7 @@ const TPos3f& CameraContext::getInvViewMtx() const {
 
 f32 CameraContext::getAspect() const {
     if (MR::isScreen16Per9()) {
-        return 16.0f / 9.0f;
+        return port_screen_aspect();
     } else {
         return static_cast< f32 >(MR::getScreenWidth()) / MR::getScreenHeight();
     }

@@ -1,14 +1,19 @@
 // OS time base, alarms (the decrementer), and miscellaneous OS services.
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
 
+#include "port/heap_routing.h"
 #include "port/port.h"
 #include "revolution/os.h"
 #include "revolution/os/OSError.h"
@@ -103,18 +108,28 @@ static OSAlarm* sAlarmHead;
 static std::mutex sTimerMutex;
 static std::condition_variable sTimerCv;
 static int64_t sTimerDeadline = INT64_MAX;  // in OSTime ticks, guarded by sTimerMutex
+// The deadline the timer thread sleeps until (INT64_MIN: awake, it will look
+// at sTimerDeadline again before sleeping), guarded by sTimerMutex.
+static int64_t sTimerSleepUntil = INT64_MIN;
 
 static void rearmTimer() {
     std::lock_guard<std::mutex> lk(sTimerMutex);
     sTimerDeadline = sAlarmHead ? sAlarmHead->fire : INT64_MAX;
-    sTimerCv.notify_all();
+    // The timer thread only needs waking when it sleeps past the new
+    // deadline: awake, it reads the deadline before sleeping; for a later
+    // one it wakes at the old time and waits again.  (Each alarm re-armed
+    // from its own handler woke it: ~4% of the game thread, galaxy41.)
+    if (sTimerDeadline < sTimerSleepUntil) sTimerCv.notify_all();
 }
 
 static void timerThread() {
+    pthread_setname_np(pthread_self(), "os-timer");
     std::unique_lock<std::mutex> lk(sTimerMutex);
     for (;;) {
         if (sTimerDeadline == INT64_MAX) {
+            sTimerSleepUntil = INT64_MAX;
             sTimerCv.wait(lk);
+            sTimerSleepUntil = INT64_MIN;
             continue;
         }
         int64_t now = rawTime();
@@ -126,7 +141,9 @@ static void timerThread() {
             continue;
         }
         int64_t waitNs = ticksToNs(sTimerDeadline - now);
+        sTimerSleepUntil = sTimerDeadline;
         sTimerCv.wait_for(lk, std::chrono::nanoseconds(waitNs));
+        sTimerSleepUntil = INT64_MIN;
     }
 }
 
@@ -281,6 +298,150 @@ extern "C" int port_log_to_stderr = 0;
 
 // The app's own copy of its log (port_log_file): the system log keeps only a
 // few minutes of a busy headset, too little to look into a session after it.
+#ifdef PORT_SP
+// Lines go to a thread of their own, which writes them to the file and to
+// stderr (the launcher keeps that in a file as well): a game step that wrote
+// its own line stood still for five seconds while the SD card was busy
+// (galaxy120 FV).  No thread ever waits for the card here.
+static int sLogFd = -1;
+static long sLogFileBytes = 0;
+static const long kLogFileMax = 16 << 20;
+static const size_t kLogBuf = 256 * 1024;
+static char sLogBuf[2][kLogBuf];  // records: length, "hh:mm:ss.mmm ", line
+static size_t sLogLen = 0;
+static int sLogActive = 0;
+static unsigned sLogLost = 0;
+static std::mutex sLogLock;  // the buffers; held for a copy only
+static std::mutex sLogIo;    // the writing
+static std::condition_variable sLogCv;
+static std::atomic<bool> sLogThread{false};
+static const size_t kLogStamp = 13;
+
+// Never waits long: a report from inside a signal may have stopped the very
+// thread that holds the lock.
+static bool lockFor(std::mutex& m, int ms) {
+    for (int i = 0; i < ms * 10; i++) {
+        if (m.try_lock()) return true;
+        usleep(100);
+    }
+    return false;
+}
+
+static void writeAll(int fd, const char* p, size_t n) {
+    while (n) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return;
+        p += w;
+        n -= (size_t)w;
+    }
+}
+
+// Under sLogIo.
+static void writeRecords(const char* buf, size_t len) {
+    static char text[kLogBuf];
+    for (int out = 0; out < 2; out++) {
+        size_t n = 0;
+        for (size_t at = 0; at + 2 <= len;) {
+            u16 size;
+            memcpy(&size, buf + at, 2);
+            const size_t skip = out ? kLogStamp : 0;  // stderr never had the time
+            memcpy(text + n, buf + at + 2 + skip, size - skip);
+            n += size - skip;
+            at += 2 + size;
+        }
+        if (out) {
+            writeAll(2, text, n);
+        } else if (sLogFd >= 0 && sLogFileBytes <= kLogFileMax) {
+            writeAll(sLogFd, text, n);
+            sLogFileBytes += (long)n;
+        }
+    }
+}
+
+static void logWriter() {
+    pthread_setname_np(pthread_self(), "log");
+    while (sLogThread.load()) {
+        {
+            std::unique_lock<std::mutex> lock(sLogLock);
+            sLogCv.wait_for(lock, std::chrono::milliseconds(500), [] { return sLogLen != 0; });
+            if (!sLogLen) continue;
+        }
+        int full;
+        size_t len;
+        unsigned lost;
+        std::lock_guard<std::mutex> io(sLogIo);  // before the buffers change over: in order also with port_log_flush()
+        {
+            std::lock_guard<std::mutex> lock(sLogLock);
+            full = sLogActive;
+            lost = sLogLost;
+            sLogLost = 0;
+            len = sLogLen;
+            sLogActive ^= 1;
+            sLogLen = 0;
+        }
+        if (len) writeRecords(sLogBuf[full], len);
+        if (lost) port_log("log: %u lines left out, the card was too slow", lost);
+    }
+}
+
+// From here on every line is written at once by whoever logs it: for a crash
+// report and the last lines of a run.
+extern "C" void port_log_flush(void) {
+    sLogThread = false;
+    const bool io = lockFor(sLogIo, 3000), lock = lockFor(sLogLock, 100);
+    if (io && lock && sLogLen) {
+        writeRecords(sLogBuf[sLogActive], sLogLen);
+        sLogLen = 0;
+    }
+    if (lock) sLogLock.unlock();
+    if (io) sLogIo.unlock();
+}
+
+extern "C" void port_log_file(const char* path) {
+    // The previous session's log is kept beside it as <path>.prev.
+    char prev[512];
+    snprintf(prev, sizeof(prev), "%s.prev", path);
+    rename(path, prev);
+    sLogFd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    PortHostAllocScope scope;
+    sLogThread = true;
+    std::thread(logWriter).detach();
+}
+
+static void logLine(const char* fmt, va_list args) {
+    char line[2 + 4096];
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    struct tm tm;
+    localtime_r(&ts.tv_sec, &tm);
+    snprintf(line + 2, kLogStamp + 1, "%02d:%02d:%02d.%03d ", tm.tm_hour, tm.tm_min, tm.tm_sec, (int)(ts.tv_nsec / 1000000));
+    const size_t room = sizeof(line) - 2 - kLogStamp - 1;  // one for the line's end
+    int n = vsnprintf(line + 2 + kLogStamp, room, fmt, args);
+    size_t body = n < 0 ? 0 : (size_t)n >= room ? room - 1 : (size_t)n;
+    u16 size = (u16)(kLogStamp + body + 1);
+    line[2 + size - 1] = '\n';
+    memcpy(line, &size, 2);
+    if (!sLogThread.load()) {
+        const bool io = lockFor(sLogIo, 200);
+        if (sLogFd >= 0) writeAll(sLogFd, line + 2, size);
+        writeAll(2, line + 2 + kLogStamp, size - kLogStamp);
+        if (io) sLogIo.unlock();
+        return;
+    }
+    if (!lockFor(sLogLock, 20)) return;
+    if (sLogLen + 2 + size <= kLogBuf - 64) {
+        memcpy(sLogBuf[sLogActive] + sLogLen, line, 2 + size);
+        sLogLen += 2 + size;
+    } else {
+        sLogLost++;
+    }
+    sLogLock.unlock();
+    sLogCv.notify_one();
+}
+#else
+extern "C" void port_log_flush(void) {}
+
 static std::mutex sLogFileLock;
 static FILE* sLogFile = nullptr;
 static long sLogFileBytes = 0;
@@ -313,7 +474,13 @@ static void logToFile(const char* fmt, va_list args) {
     sLogFileBytes += n > 0 ? n + 1 : 1;
 }
 
+#endif
+
 extern "C" void port_vlog(const char* fmt, va_list args) {
+#ifdef PORT_SP
+    logLine(fmt, args);
+    return;
+#else
     {
         va_list copy;
         va_copy(copy, args);
@@ -333,6 +500,7 @@ extern "C" void port_vlog(const char* fmt, va_list args) {
     vfprintf(stderr, fmt, args);
     fputc('\n', stderr);
 #endif
+#endif
 }
 
 extern "C" void port_log(const char* fmt, ...) {
@@ -345,6 +513,12 @@ extern "C" void port_log(const char* fmt, ...) {
 extern "C" void port_fatal(const char* fmt, ...) {
     va_list args;
     va_start(args, fmt);
+#ifdef PORT_SP
+    port_log_flush();
+    logLine(fmt, args);
+    va_end(args);
+    abort();
+#else
     {
         va_list copy;
         va_copy(copy, args);
@@ -367,6 +541,7 @@ extern "C" void port_fatal(const char* fmt, ...) {
 #endif
     va_end(args);
     abort();
+#endif
 }
 
 extern "C" {

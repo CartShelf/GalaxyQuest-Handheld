@@ -4,6 +4,7 @@
 // game exactly; file sizes come from the cooked (decompressed, byte-swapped)
 // files on the host.  Reads run on a worker thread and complete through the
 // DVD interrupt, like the real drive.
+#include <pthread.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -259,8 +260,9 @@ static s64 entrySize(u32 entry) {
     FstEntry& fe = sFst[entry];
     if (fe.size < 0) {
         struct stat st;
-        fe.size = (stat(fe.hostPath.c_str(), &st) == 0) ? (s64)st.st_size : 0;
-        if (fe.size == 0) {
+        bool found = stat(fe.hostPath.c_str(), &st) == 0;
+        fe.size = found ? (s64)st.st_size : 0;
+        if (!found) {  // (an empty file is a real one: the USA disc has AudioRes/Waves/B109take_0.aw at 0 bytes)
             port_log("dvd: missing file %s", fe.hostPath.c_str());
         }
     }
@@ -349,6 +351,7 @@ static int openEntry(u32 entry) {
 }
 
 static void workerMain() {
+    pthread_setname_np(pthread_self(), "dvd-read");
     for (;;) {
         ReadRequest req;
         {
@@ -373,6 +376,7 @@ static void workerMain() {
                 if ((size_t)got < want) {
                     memset(dst + got, 0, want - (size_t)got);  // past EOF the drive returns adjacent data
                 }
+                port_mem_touch(dst, want);
                 b->transferredSize = b->length;
                 result = (s32)b->length;
             }
@@ -408,6 +412,9 @@ static void dvdIrq() {
 }
 
 static void submit(DVDCommandBlock* b, u32 entry) {
+    // The queue grows on the calling game thread: its nodes come from the host heap, since the worker frees them
+    // (libstdc++'s deque frees a node every 32 requests; only game threads may touch the game heap).
+    PortHostAllocScope scope;
     b->state = kStateBusy;
     b->transferredSize = 0;
     std::lock_guard<std::mutex> lk(sQueueMutex);

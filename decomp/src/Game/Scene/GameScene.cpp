@@ -1,3 +1,4 @@
+#include "Game/System/GameDataFunction.hpp"
 #include "Game/Scene/GameScene.hpp"
 #include "Game/Player/MarioAccess.hpp"
 #include "Game/LiveActor/HitSensor.hpp"
@@ -174,7 +175,16 @@ void GameScene::init() {
     }
 }
 
+#ifdef TARGET_PC
+// Play recordings (platform/src/input/wpad.cpp).
+extern "C" void port_play_stage(const char* stage, int scenario);
+extern "C" void port_play_update(int kind, const float* pos);
+#endif
+
 void GameScene::start() {
+#ifdef TARGET_PC
+    port_play_stage(MR::getCurrentStageName(), MR::getCurrentScenarioNo());
+#endif
     AudWrap::getSceneMgr()->startScene();
 
     if (MR::isGlobalTimerEnd()) {
@@ -203,29 +213,61 @@ void GameScene::update() {
             skipKind = PORT_SKIP_TALK;  // most people's talk is no cutscene
         }
         port_skip_context(skipKind);
+        port_play_update(skipKind, MR::isExistMario() && isNerve(GET_NERVE(GameScene, GameSceneAction)) ? &MR::getPlayerPos()->x : nullptr);
     }
 #endif
     mPauseCtrl->updateNerve();
     updateNerve();
 #ifdef TARGET_PC
     {
-        // Debug: PETARI_STAGE="Galaxy[:scenario]" enters that galaxy once
-        // ordinary gameplay has run for two seconds (for testing levels).
+        // Debug: PETARI_STAGE="Galaxy[:scenario[:start[:zone]]]" enters that
+        // galaxy once ordinary gameplay has run for two seconds (for testing
+        // levels), at one of its own start points (MarioNo in the zone).
+        // GALAXY_TOUR="<as PETARI_STAGE>;..." enters one after the other, the
+        // next after GALAXY_TOUR_SECS (120) seconds of play in it, for
+        // recording play in many levels without touching a menu.
         static int sGameplayFrames = 0;
         static bool sJumped = false;
         const char* stage = getenv("PETARI_STAGE");
+        static const char* sTour = getenv("GALAXY_TOUR");
+        static char sTourStage[64];
+        if (sTour != nullptr) {
+            static const char* sNext = sTour;
+            static const char* sSecs = getenv("GALAXY_TOUR_SECS");
+            static int sPlayed = 0;
+            stage = sTourStage;
+            if (isNerve(GET_NERVE(GameScene, GameSceneAction)) && !MR::isStageFileSelect() && !MR::isDemoActive()) {
+                sPlayed++;
+            }
+            if (*sNext && (sTourStage[0] == 0 || (sJumped && sPlayed >= (sSecs ? atoi(sSecs) : 120) * 60))) {
+                size_t n = strcspn(sNext, ";");
+                snprintf(sTourStage, sizeof(sTourStage), "%.*s", (int)n, sNext);
+                sNext += n;
+                if (*sNext == ';') {
+                    sNext++;
+                }
+                sJumped = false;
+                sGameplayFrames = 0;
+                sPlayed = 0;
+            }
+        }
         if (!sJumped && stage && *stage && isNerve(GET_NERVE(GameScene, GameSceneAction)) && !MR::isStageFileSelect() && !MR::isDemoActive()) {
             if (++sGameplayFrames >= 120) {
                 static char name[64];
                 snprintf(name, sizeof(name), "%s", stage);
-                s32 scenario = 1;
+                int scenario = 1, start = 0, zone = 0;
                 if (char* colon = strchr(name, ':')) {
                     *colon = 0;
-                    scenario = atoi(colon + 1);
+                    sscanf(colon + 1, "%d:%d:%d", &scenario, &start, &zone);
                 }
                 sJumped = true;
-                OSReport("port: jumping to %s scenario %d\n", name, (int)scenario);
-                MR::requestChangeStageInGameMoving(name, scenario);
+                // A recording tour and its replays never end in a game over
+                // (the save is a copy).
+                if (sTour != nullptr || getenv("GALAXY_REPLAY") != nullptr) {
+                    GameDataFunction::addPlayerLeft(50 - GameDataFunction::getPlayerLeft());
+                }
+                OSReport("port: jumping to %s scenario %d, start %d in zone %d\n", name, scenario, start, zone);
+                MR::requestChangeStageInGameMoving(name, scenario, JMapIdInfo(start, zone));
             }
         }
     }

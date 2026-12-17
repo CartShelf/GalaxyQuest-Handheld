@@ -125,9 +125,17 @@ Tamakoro::Tamakoro(const char* pName)
     mBgmCtrl = new AudTamakoroBgmCtrl();
 }
 
+#ifdef TARGET_PC
+class ModelManager;
+void port_watch_model(ModelManager* pManager);
+#endif
+
 void Tamakoro::init(const JMapInfoIter& rIter) {
     MR::initDefaultPos(this, rIter);
     initModelManagerWithAnm("Tamakoro", nullptr, false);
+#ifdef TARGET_PC
+    port_watch_model(mModelManager);
+#endif
     MR::connectToScene(this, MR::MovementType_Ride, MR::CalcAnimType_Ride, MR::DrawBufferType_IndirectMapObjStrongLight, MR::DrawType_None);
     MR::makeQuatFromRotate(&mBallRotateQuat, this);
     MR::initShadowVolumeSphere(this, mBaseRadius);

@@ -317,6 +317,16 @@ static inline void gameFree(void* pData) {
         port_host_free(pData);
         return;
     }
+    if (!port_is_game_thread()) {
+        // A game-heap block freed on a host thread (a container grown on a game thread outside a
+        // PortHostAllocScope): the heap's lock needs an emulated thread, so the block is left in place
+        // (a small leak) instead of crashing in OSLockMutex.  Logged once, to find the container.
+        static int sWarned = 0;
+        if (!sWarned++) {
+            port_log("heap: game-heap block %p freed on a host thread; left allocated", pData);
+        }
+        return;
+    }
     JKRHeap::free(pData, nullptr);
 }
 

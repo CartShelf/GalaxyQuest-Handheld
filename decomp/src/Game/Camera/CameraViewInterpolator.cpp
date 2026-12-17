@@ -8,6 +8,7 @@
 #include "Game/Util/CameraUtil.hpp"
 #include "Game/Util/MapUtil.hpp"
 #include "Game/Util/MathUtil.hpp"
+#include "Game/Util/SystemUtil.hpp"
 #include "Game/Util/TriangleFilter.hpp"
 
 void CameraViewInterpolator_FORCE_MATCH_SDATA2() {
@@ -199,7 +200,7 @@ bool CameraViewInterpolator::calcBinder(TVec3f* pBindDir, const TVec3f& rTargetP
     mGravity.set(grav);
 
     f32 nearPlaneHeight = MR::tanDegree(MR::getFovy() * 0.5f) * ::sNearZ;
-    f32 nearPlaneWidth = nearPlaneHeight * 16.0f / 9.0f;
+    f32 nearPlaneWidth = nearPlaneHeight * (MR::isScreen16Per9() ? port_screen_aspect() : 4.0f / 3.0f);
 
     mBinder->mRadius = MR::sqrt(::sCollisionBallRadius + nearPlaneHeight * nearPlaneHeight + nearPlaneWidth * nearPlaneWidth);
     *pBindDir = mBinder->bind(diff);

@@ -415,6 +415,11 @@ void CollisionShadow::drawAndCaptureTex(J3DModelX* pModel, const TVec3f& rPositi
         return;
     }
 
+#ifdef TARGET_PC
+    const bool marked = !(_308 & 6);
+    if (marked) port_gx_marker(PORT_GX_MARK_SHADOWTEX_BEGIN);
+#endif
+
     if (!(_308 & 2)) {
         setViewMtx(_24);
         TDDraw::setup(0, 0, 1);
@@ -458,6 +463,9 @@ void CollisionShadow::drawAndCaptureTex(J3DModelX* pModel, const TVec3f& rPositi
         GXRenderModeObj* mode = JUTVideo::getManager()->getRenderMode();
         GXSetCopyFilter(GX_FALSE, mode->sample_pattern, GX_FALSE, mode->vfilter);
         JUTTexture::captureDolTexture(destination, _2FC, _2FE, 608 - _2FC, 0, false, GX_CTF_A8);
+#ifdef TARGET_PC
+        if (marked) port_gx_marker(PORT_GX_MARK_SHADOWTEX_END);
+#endif
         GXSetCopyFilter(GX_FALSE, mode->sample_pattern, GX_TRUE, mode->vfilter);
         GXInvalidateTexAll();
     }

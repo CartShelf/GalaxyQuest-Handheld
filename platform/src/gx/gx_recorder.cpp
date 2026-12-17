@@ -1,3 +1,8 @@
+#include <atomic>
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
+#include <functional>
 // Game-thread half of the renderer: records the GX command stream into
 // self-contained frames (see gx_record.h).
 //
@@ -5,6 +10,7 @@
 // big-endian; vertex arrays referenced by index are little-endian (cooked
 // model data, or written by the CPU), except single-byte components.
 // Texture memory stays big-endian and is decoded here.
+#include <math.h>
 #include <string.h>
 
 #include <unordered_map>
@@ -15,7 +21,12 @@
 #include "port/port.h"
 #include "tex_decode.h"
 
+#ifdef PORT_SP
+extern std::atomic<unsigned> gTexKept, gTexKeptKB, gTexDropped;  // sp_mem.cpp
+#endif
+
 namespace gpu {
+std::atomic<uint64_t> gGameStep{0}, gPictureStep[64];
 
 // ---------------------------------------------------------------------------
 // Frame queue
@@ -410,7 +421,40 @@ u32 loadVertices(WordBuffer& out, const u8* data, u32 count, int vat, u32 stride
 // read, once per FIFO flush: the CPU may rewrite arrays between flushes
 // (CPU skinning, blend shapes), never while a flush is being processed.
 // ---------------------------------------------------------------------------
+#if defined(__ARM_FEATURE_CRC32)
+// The SP's Cortex-A53 hashes with its CRC32 instructions: four independent
+// lanes, 8 bytes per instruction, several times faster than the 64-bit
+// multiplies below (arrays hashing was a third of the gx-record thread).
+// GALAXY_XXHASH=1 keeps the multiply hash.
+static u64 hashRangeCrc(const u8* p, size_t n) {
+    uint32_t c0 = 0x9E3779B9u, c1 = 0x85EBCA6Bu, c2 = 0xC2B2AE35u, c3 = 0x27D4EB2Fu;
+    size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        u64 v[4];
+        memcpy(v, p + i, 32);
+        c0 = __crc32cd(c0, v[0]);
+        c1 = __crc32cd(c1, v[1]);
+        c2 = __crc32cd(c2, v[2]);
+        c3 = __crc32cd(c3, v[3]);
+    }
+    for (; i + 8 <= n; i += 8) {
+        u64 v;
+        memcpy(&v, p + i, 8);
+        c0 = __crc32cd(c0, v);
+    }
+    for (; i < n; i++) {
+        c1 = __crc32cb(c1, p[i]);
+    }
+    c2 = __crc32cd(c2, (u64)n);
+    return (((u64)(c0 ^ (c2 << 7)) << 32) | (u64)(c1 ^ (c3 * 0x9E3779B1u))) ^ ((u64)c3 << 17);
+}
+#endif
+
 u64 hashRange(const u8* p, size_t n) {
+#if defined(__ARM_FEATURE_CRC32)
+    static const bool xx = getenv("GALAXY_XXHASH") && strcmp(getenv("GALAXY_XXHASH"), "1") == 0;
+    if (!xx) return hashRangeCrc(p, n);
+#endif
     // xxHash64-style rounds on four lanes.
     const u64 k1 = 0x9E3779B185EBCA87ull, k2 = 0xC2B2AE3D27D4EB4Full;
     u64 h[4] = {k1 + k2, k2, 0, 0 - k1};
@@ -474,6 +518,45 @@ struct DlDraw {
     u32 prim, word, count, flags;  // vertices: words from `word` in DlEntry::words
 };
 
+// GALAXY_TRACKMEM: what stayed the same for 60 frames (display lists, the
+// vertex arrays they read, textures) was compared or hashed again for every
+// picture: ~45% of the gx-record thread in the Observatory.
+//   1: looked at again only when a block of it was stamped since
+//      (port_mem_touch: the game flushes its cache after writing what the
+//      GPU reads), when it was not used in the frame before, and every 20
+//      to 35 frames in any case (writes nobody flushed; every 5 to 8 up to
+//      galaxy97, GALAXY_RECHECK=5: 80 galaxy visits found none, and it
+//      hashed 400 KB a picture in the Observatory);
+//   2 (test): looked at every time as with 0, and counts where 1 would have
+//      missed a change.
+#ifdef PORT_SP
+constexpr int kTrackMemDefault = 1;  // (os_mem.cpp has the same)
+#else
+constexpr int kTrackMemDefault = 0;
+#endif
+int trackMem() {
+    static const int mode = getenv("GALAXY_TRACKMEM") ? atoi(getenv("GALAXY_TRACKMEM")) : kTrackMemDefault;
+    return mode;
+}
+
+u64 recheckFrames() {
+    static const u64 n = getenv("GALAXY_RECHECK") ? (u64)atoi(getenv("GALAXY_RECHECK")) : 20;
+    return n;
+}
+
+struct MemCheck {
+    u64 since = 0;       // frame the contents last changed
+    u64 full = 0;        // frame they were last looked at
+    u64 used = 0;        // frame they were last asked for
+    u32 epoch = 0;       // stamps up to this one were seen then
+    void looked(u64 frame, u32 ep) { full = used = frame, epoch = ep; }
+    void changed(u64 frame, u32 ep) { since = frame, looked(frame, ep); }
+    // (the caller also asks port_mem_touched_since)
+    bool trusted(u64 frame, u32 addr) const {
+        return since + 60 <= frame && used + 1 >= frame && frame - full < recheckFrames() + ((addr >> 5) % (recheckFrames() >= 16 ? 16 : 4));
+    }
+};
+
 struct DlEntry {
     std::vector<u8> bytes;  // the list's contents when it was decoded
     VtxState state;
@@ -481,9 +564,132 @@ struct DlEntry {
     std::vector<DlDraw> draws;
     std::vector<ArrayDep> deps;
     u64 lastUsed = 0;  // frame number
+    u64 recordedAt = 0;  // frame number the vertices were decoded in
     bool valid = false;
     bool drawsOnly = false;  // no register loads between the draws: replayed without parsing
+    std::shared_ptr<const StaticMesh> mesh;  // kept on the GPU (GALAXY_STATICGEO)
+    bool meshTried = false;
+    MemCheck check;
 };
+
+// The mesh of a list's draws, or null when they can't be one: other
+// primitives than triangles, mixed vertex formats, too many vertices for
+// 16-bit indices.  The lists are thousands of short strips that repeat their
+// neighbours' vertices: equal vertices become one, so the GPU shades each once.
+static std::shared_ptr<const StaticMesh> buildStaticMesh(const DlEntry& e) {
+    u32 flags = e.draws[0].flags, nw = vtxWords(flags);
+    for (const DlDraw& d : e.draws) {
+        if ((d.prim & 0xF8) > 0xA0 || d.flags != flags) return nullptr;
+    }
+    auto m = std::make_shared<StaticMesh>();
+    m->flags = flags;
+    m->draws = (u32)e.draws.size();
+    std::unordered_multimap<u64, u32> seen;
+    seen.reserve(e.words.size() / nw);
+    std::vector<u32> ids;
+    u32 unique = 0;
+    for (const DlDraw& d : e.draws) {
+        ids.resize(d.count);
+        for (u32 v = 0; v < d.count; v++) {
+            const u32* src = e.words.data() + d.word + (size_t)v * nw;
+            u64 h = hashRange((const u8*)src, nw * 4);
+            u32 id = ~0u;
+            auto range = seen.equal_range(h);
+            for (auto it = range.first; it != range.second; ++it) {
+                if (memcmp(m->words.data() + (size_t)it->second * nw, src, nw * 4) == 0) {
+                    id = it->second;
+                    break;
+                }
+            }
+            if (id == ~0u) {
+                id = unique++;
+                if (unique > 0xFFFF) return nullptr;
+                m->words.insert(m->words.end(), src, src + nw);
+                seen.emplace(h, id);
+            }
+            ids[v] = id;
+        }
+        auto tri = [&](u32 a, u32 b, u32 c) {
+            a = ids[a], b = ids[b], c = ids[c];
+            if (a == b || b == c || a == c) return;  // no area
+            m->indices.push_back((u16)a);
+            m->indices.push_back((u16)b);
+            m->indices.push_back((u16)c);
+        };
+        // Same triangles, in the same order and winding, as Builder::appendIndices.
+        switch (d.prim & 0xF8) {
+        case 0x80:
+        case 0x88:
+            for (u32 v = 0; v + 4 <= d.count; v += 4) tri(v, v + 1, v + 2), tri(v, v + 2, v + 3);
+            break;
+        case 0x90:
+            for (u32 v = 0; v + 3 <= d.count; v += 3) tri(v, v + 1, v + 2);
+            break;
+        case 0x98:
+            for (u32 v = 0; v + 2 < d.count; v++) tri(v + (v & 1), v + 1 - (v & 1), v + 2);
+            break;
+        case 0xA0:
+            for (u32 v = 1; v + 1 < d.count; v++) tri(0, v, v + 1);
+            break;
+        default:
+            return nullptr;
+        }
+    }
+    if (m->indices.empty()) return nullptr;
+    for (u32 v = 0; v < unique; v++) {
+        const u32* src = m->words.data() + (size_t)v * nw;
+        float p[3];
+        memcpy(p, src, sizeof(p));
+        u32 mtx = (flags & VF_POSMTX) ? src[3] : ~0u;
+        StaticMesh::Bounds* b = nullptr;
+        for (StaticMesh::Bounds& have : m->bounds) {
+            if (have.mtx == mtx) b = &have;
+        }
+        if (!b) {
+            m->bounds.push_back({mtx, {p[0], p[1], p[2]}, {p[0], p[1], p[2]}});
+            continue;
+        }
+        for (int i = 0; i < 3; i++) {
+            b->lo[i] = fminf(b->lo[i], p[i]);
+            b->hi[i] = fmaxf(b->hi[i], p[i]);
+        }
+    }
+    for (int c = 0, at = 3 + ((flags & VF_POSMTX) ? 1 : 0) + ((flags & VF_NRM) ? 3 : 0) + ((flags & VF_NBT) ? 6 : 0); c < 2; c++) {
+        if (!(flags & (VF_CLR0 << c))) continue;
+        u32 low = 255, high = 0;
+        for (u32 v = 0; v < unique; v++) {
+            const u32 a = m->words[(size_t)v * nw + at] >> 24;  // (bytes r, g, b, a)
+            low = std::min(low, a);
+            high = std::max(high, a);
+        }
+        m->alphaLo[c] = (u8)low;
+        m->alphaHi[c] = (u8)high;
+        at++;
+    }
+    const u32 step = StaticMesh::kChunkTris * 3, total = (u32)m->indices.size();
+    for (u32 at = 0; meshChunks() && total >= 2 * step && at < total; at += step) {
+        StaticMesh::Chunk c = {at, std::min(step, total - at), ~0u, 0, (u32)m->chunkBounds.size(), 0};
+        for (u32 k = at; k < at + c.count; k++) {
+            const u32 v = m->indices[k], *src = m->words.data() + (size_t)v * nw;
+            c.minVertex = std::min(c.minVertex, v);
+            c.maxVertex = std::max(c.maxVertex, v);
+            float p[3];
+            memcpy(p, src, sizeof(p));
+            const u32 mtx = (flags & VF_POSMTX) ? src[3] : ~0u;
+            u32 b = c.box;
+            while (b < m->chunkBounds.size() && m->chunkBounds[b].mtx != mtx) b++;
+            if (b == m->chunkBounds.size()) m->chunkBounds.push_back({mtx, {p[0], p[1], p[2]}, {p[0], p[1], p[2]}});
+            StaticMesh::Bounds& box = m->chunkBounds[b];
+            for (int i = 0; i < 3; i++) {
+                box.lo[i] = fminf(box.lo[i], p[i]);
+                box.hi[i] = fmaxf(box.hi[i], p[i]);
+            }
+        }
+        c.boxes = (u32)m->chunkBounds.size() - c.box;
+        m->chunks.push_back(c);
+    }
+    return m;
+}
 
 // ---------------------------------------------------------------------------
 // Textures
@@ -502,8 +708,11 @@ struct TexKeyHash {
 
 struct TexEntry {
     std::shared_ptr<TexImage> image;
+    size_t bytes = 0;  // its pixels
     u64 dataHash = 0;
     u64 checkedFrame = ~0ull;
+    u64 tlutHash = 0;
+    MemCheck check;
 };
 
 // Destinations of EFB copies the game asked to keep (port_gx_keep_efb_copy).
@@ -529,6 +738,7 @@ struct EfbCopyInfo {
 struct Recorder final : Backend {
     std::unique_ptr<Frame> frame{new Frame()};
     u64 frameNumber = 1;
+    u64 frameStep = 0;  // the game step the frame was drawn in
     u8 tlutMem[0x80000];  // TMEM half used for palettes
     std::unordered_map<TexKey, TexEntry, TexKeyHash> texCache;
     std::unordered_map<const TexImage*, u32> frameTexIndex;
@@ -554,6 +764,12 @@ struct Recorder final : Backend {
         u64 noDrawsUntil = 0;  // the list drew nothing when last seen: not cached until this frame
     };
     std::unordered_map<u64, DlSlot> dlCache;
+    struct DlRecent {
+        u64 key = 0;
+        DlSlot* slot = nullptr;  // (map nodes stay where they are; emptied before any is erased)
+    };
+    static constexpr u32 kDlRecent = 4096;
+    std::vector<DlRecent> dlRecent = std::vector<DlRecent>(kDlRecent);
     bool dlCacheOn = getenv("PETARI_NODLCACHE") == nullptr;
     // PETARI_DLCHECK=1: every cached draw is decoded as well and compared
     // (lists are then replayed a draw at a time).
@@ -568,8 +784,15 @@ struct Recorder final : Backend {
     // Array ranges hashed during the current FIFO flush (address << 32 | bytes).
     std::unordered_map<u64, u64> flushHashes;
     u64 flushHashesStream = ~0ull;
+    u64 meshFrame = 0;
+    int meshesBuilt = 0;
     struct DlStats {
         u64 calls = 0, hits = 0, recorded = 0, hashedBytes = 0, copiedWords = 0, decodedWords = 0;
+        // Replayed lists whose vertices have not changed for 60 frames, by
+        // size (KB: <1, <2, <4, <8, <16, 16+): what geometry kept on the GPU
+        // could save, against the draw calls it would add.
+        u64 meshCalls = 0, meshWords = 0, meshWordsIn = 0, meshWordsOut = 0;
+        u64 staticCalls[6] = {}, staticWords[6] = {}, staticDraws[6] = {};
     } dlStats;
 
     Recorder() {
@@ -621,6 +844,57 @@ struct Recorder final : Backend {
         return h;
     }
 
+    // Once a frame: what is looked at in it holds every stamp up to here.
+    u64 epochFrame = ~0ull;
+    u32 epochNow = 0;
+    u32 memEpoch() {
+        if (epochFrame != frameNumber) {
+            epochFrame = frameNumber;
+            epochNow = port_mem_epoch_next();
+        }
+        return epochNow;
+    }
+    struct TrackStats {
+        u64 lists = 0, listsSkipped = 0, tex = 0, texSkipped = 0, texHashed = 0, missed = 0;
+    } trackStats;
+
+    bool unchanged(const DlEntry& e, u32 addr, const u8* data, u32 size) {
+        if (!e.check.trusted(frameNumber, addr) || port_mem_touched_since(data, size, e.check.epoch)) return false;
+        for (const ArrayDep& d : e.deps) {
+            if (port_mem_touched_since(memPtr(d.addr), d.bytes, e.check.epoch)) return false;
+        }
+        return true;
+    }
+
+    // The list's contents and the arrays it reads are those it was recorded from.
+    bool listCurrent(DlEntry& e, u32 addr, const u8* data, u32 size) {
+        const int mode = trackMem();
+        if (!mode) {
+            return memcmp(e.bytes.data(), data, size) == 0 && depsCurrent(e);
+        }
+        u32 ep = memEpoch();
+        trackStats.lists++;
+        bool skip = unchanged(e, addr, data, size);
+        if (skip) {
+            trackStats.listsSkipped++;
+            if (mode == 1) {
+                e.check.used = frameNumber;
+                return true;
+            }
+        }
+        bool same = memcmp(e.bytes.data(), data, size) == 0 && depsCurrent(e);
+        if (skip && !same && trackStats.missed++ < 40) {
+            port_log("trackmem: list %08x (%u bytes) changed unannounced, %s", addr, size,
+                     memcmp(e.bytes.data(), data, size) != 0 ? "the list itself" : "an array it reads");
+        }
+        if (same && (mode == 1 || !skip)) {
+            e.check.looked(frameNumber, ep);
+        } else if (same) {
+            e.check.used = frameNumber;
+        }
+        return same;
+    }
+
     bool depsCurrent(const DlEntry& e) {
         for (const ArrayDep& d : e.deps) {
             if (arrayHash(d.addr, d.bytes) != d.hash) {
@@ -637,7 +911,12 @@ struct Recorder final : Backend {
             return false;
         }
         dlStats.calls++;
-        DlSlot& slot = dlCache[((u64)addr << 32) | size];
+        // (The slots of lists asked for lately, without the map's lookup: 12%
+        // of this thread in the Observatory, waiting for memory.)
+        const u64 slotKey = ((u64)addr << 32) | size;
+        DlRecent& recent = dlRecent[((addr >> 5) ^ (addr >> 16)) & (kDlRecent - 1)];
+        if (!recent.slot || recent.key != slotKey) recent = {slotKey, &dlCache[slotKey]};
+        DlSlot& slot = *recent.slot;
         dlSlot = &slot;
         if (frameNumber < slot.noDrawsUntil) {
             return false;  // a material list: registers only
@@ -646,11 +925,11 @@ struct Recorder final : Backend {
         st.capture();
         DlEntry* victim = nullptr;
         for (DlEntry& e : slot.ways) {
-            if (e.valid && e.state == st && e.bytes.size() == size && memcmp(e.bytes.data(), data, size) == 0 && depsCurrent(e)) {
+            if (e.valid && e.state == st && e.bytes.size() == size && listCurrent(e, addr, data, size)) {
                 e.lastUsed = frameNumber;
                 dlStats.hits++;
                 if (e.drawsOnly && !dlCheck) {
-                    replayDraws(e);
+                    if (!replayMesh(e)) replayDraws(e);
                     dlSlot = nullptr;
                     return true;
                 }
@@ -675,13 +954,44 @@ struct Recorder final : Backend {
         e.words.clear();
         e.draws.clear();
         e.deps.clear();
+        e.mesh.reset();
+        e.meshTried = false;
         e.lastUsed = frameNumber;
+        e.recordedAt = frameNumber;
+        if (trackMem()) e.check.changed(frameNumber, memEpoch());
         e.drawsOnly = true;
         dlEntry = &e;
         dlReplay = false;
         dlUse.reset();
         dlStats.recorded++;
         return false;
+    }
+
+    // A large list unchanged for 60 frames: drawn from the GPU's own copy.
+    // At most two are built a frame (they come in dozens as a scene starts).
+    bool replayMesh(DlEntry& e) {
+        static const size_t minWords = (size_t)staticGeoKB() * 256;
+        if (!minWords || e.words.size() < minWords) return false;
+        if (!e.mesh) {
+            if (e.meshTried || e.recordedAt + 60 > frameNumber) return false;
+            if (meshFrame != frameNumber) meshFrame = frameNumber, meshesBuilt = 0;
+            if (meshesBuilt >= 2) return false;
+            meshesBuilt++;
+            e.meshTried = true;
+            e.mesh = buildStaticMesh(e);
+            if (!e.mesh) return false;
+            dlStats.meshWordsIn += e.words.size();
+            dlStats.meshWordsOut += e.mesh->words.size();
+        }
+        resolveTextures();
+        u32* cmd = appendCmds(2);
+        cmd[0] = CMD_MESH;
+        cmd[1] = (u32)frame->meshes.size();
+        frame->meshes.push_back(e.mesh);
+        frame->draws += e.mesh->draws;
+        dlStats.meshCalls++;
+        dlStats.meshWords += e.words.size();
+        return true;
     }
 
     // A cached list of draws alone: all its vertices in one copy, and the
@@ -704,6 +1014,13 @@ struct Recorder final : Backend {
         }
         frame->draws += (u32)e.draws.size();
         dlStats.copiedWords += e.words.size();
+        if (e.recordedAt + 60 <= frameNumber) {
+            size_t kb = e.words.size() * 4 / 1024;
+            int b = kb < 1 ? 0 : kb < 2 ? 1 : kb < 4 ? 2 : kb < 8 ? 3 : kb < 16 ? 4 : 5;
+            dlStats.staticCalls[b]++;
+            dlStats.staticWords[b] += e.words.size();
+            dlStats.staticDraws[b] += e.draws.size();
+        }
     }
 
     // A register load while a list is being recorded: it is replayed
@@ -853,6 +1170,16 @@ struct Recorder final : Backend {
         }
         if (toXfb) {
             frame->xfbCopies++;
+            // A frame ends with its display copy.  Cutting at the VI flip
+            // instead (the old way) let a triple-buffering game's next frame
+            // start before the flip: its first draws (sky, scene) went out
+            // with the previous frame and the rest (Mario, the HUD) with the
+            // next, which then showed only part of the picture: the flicker.
+            // GALAXY_CUT_AT_VI=1 restores the old cut.
+            static const bool cutAtVi = getenv("GALAXY_CUT_AT_VI") && strcmp(getenv("GALAXY_CUT_AT_VI"), "1") == 0;
+            if (!cutAtVi) {
+                endFrame();
+            }
             return;
         }
         u32 addr = (bp[0x4B] & 0xFFFFFF) << 5;
@@ -997,16 +1324,43 @@ struct Recorder final : Backend {
         if (e.checkedFrame != frameNumber) {
             e.checkedFrame = frameNumber;
             const u8* src = memPtr(addr);
-            u64 h = hashBytes(src, total);
+            u64 tlutHash = 0;
             if (ci) {
                 u32 entries = fmt == TF_CI4 ? 16 : fmt == TF_CI8 ? 256 : 16384;
-                h ^= hashBytes(tlutMem + (key.tlutAddr & (sizeof(tlutMem) - 1)), entries * 2) * 31;
+                tlutHash = hashBytes(tlutMem + (key.tlutAddr & (sizeof(tlutMem) - 1)), entries * 2) * 31;
             }
+            const int track = trackMem();
+            bool skip = false;
+            u32 ep = 0;
+            if (track) {
+                ep = memEpoch();
+                trackStats.tex++;
+                skip = e.image && tlutHash == e.tlutHash && e.check.trusted(frameNumber, addr) && !port_mem_touched_since(src, total, e.check.epoch);
+                trackStats.texSkipped += skip;
+            }
+            u64 h;
+            if (skip && track == 1) {
+                h = e.dataHash;
+                e.check.used = frameNumber;
+            } else {
+                h = hashBytes(src, total) ^ tlutHash;
+                trackStats.texHashed += total;
+                if (track) {
+                    if (skip && h != e.dataHash && trackStats.missed++ < 40) {
+                        port_log("trackmem: texture %08x (%zu bytes, format %u, %ux%u) changed unannounced", addr, total, fmt, width, height);
+                    }
+                    if (h != e.dataHash) e.check.changed(frameNumber, ep);
+                    else if (skip) e.check.used = frameNumber;
+                    else e.check.looked(frameNumber, ep);
+                }
+            }
+            e.tlutHash = tlutHash;
             if (!e.image || h != e.dataHash) {
                 // Images are immutable once handed to a frame: build a new one.
                 e.dataHash = h;
                 e.image = std::make_shared< TexImage >();
                 decode(*e.image, src, key);
+                e.bytes = e.image->rgba.size() * 4;
             }
         }
 
@@ -1019,6 +1373,30 @@ struct Recorder final : Backend {
         frameTexIndex[e.image.get()] = index;
         return index;
     }
+
+#ifdef PORT_SP
+    void trimTextures() {
+        static const size_t keep = (debugEnv("GALAXY_TEXKEEP") ? (size_t)atoi(debugEnv("GALAXY_TEXKEEP")) : 64) << 20;
+        size_t bytes = 0;
+        std::vector<std::pair<u64, TexKey>> old;
+        for (auto& kv : texCache) {
+            bytes += kv.second.bytes;
+            if (frameNumber - kv.second.checkedFrame > 600) old.push_back({kv.second.checkedFrame, kv.first});
+        }
+        if (keep && bytes > keep) {
+            std::sort(old.begin(), old.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (auto& o : old) {
+                if (bytes <= keep / 4 * 3) break;
+                auto it = texCache.find(o.second);
+                bytes -= it->second.bytes;
+                texCache.erase(it);
+                gTexDropped++;
+            }
+        }
+        gTexKept = (unsigned)texCache.size();
+        gTexKeptKB = (unsigned)(bytes >> 10);
+    }
+#endif
 
     void decode(TexImage& img, const u8* src, const TexKey& key) {
         size_t texels = 0;
@@ -1037,6 +1415,10 @@ struct Recorder final : Backend {
             dst += (size_t)w * h;
             p += texLevelSize(key.fmt, w, h);
         }
+        u32 low = 0xFF000000u, high = 0;
+        for (u32 c : img.rgba) low = std::min(low, c & 0xFF000000u), high = std::max(high, c & 0xFF000000u);
+        img.alphaLo = (u8)(low >> 24);
+        img.alphaHi = (u8)(high >> 24);
         img.version++;
     }
 
@@ -1046,6 +1428,7 @@ struct Recorder final : Backend {
         if (frame->xfbCopies == 0 && frame->cmds.size() < (16u << 20)) {
             return;
         }
+        gPictureStep[frameNumber % 64].store(frameStep);
         frame->number = frameNumber++;
         static const bool perfLog = getenv("PETARI_PERFLOG") != nullptr;
         if (perfLog && frame->number % 600 == 0) {
@@ -1064,10 +1447,35 @@ struct Recorder final : Backend {
                      (unsigned long long)(s.calls / 600), (unsigned long long)(s.hits / 600), (unsigned long long)(s.recorded / 600),
                      (unsigned long long)(s.hashedBytes / 600 / 1024), (unsigned long long)(s.copiedWords * 4 / 600 / 1024),
                      (unsigned long long)(s.decodedWords * 4 / 600 / 1024), entries, bytes >> 20);
+            if (staticGeoKB()) {
+                port_log("perf: static meshes per frame: %.1f drawn from the GPU, %.0f KB not copied; built since the last report: %llu KB, %llu KB "
+                         "after merging vertices",
+                         s.meshCalls / 600.0, s.meshWords * 4 / 600.0 / 1024, (unsigned long long)(s.meshWordsIn * 4 / 1024),
+                         (unsigned long long)(s.meshWordsOut * 4 / 1024));
+            }
+            static const char* const kSize[6] = {"under 1 KB", "1-2 KB", "2-4 KB", "4-8 KB", "8-16 KB", "16 KB and up"};
+            for (int b = 0; b < 6; b++) {
+                port_log("perf: static lists per frame, %s: %.1f calls, %.0f KB, %.0f draws", kSize[b], s.staticCalls[b] / 600.0,
+                         s.staticWords[b] * 4 / 600.0 / 1024, s.staticDraws[b] / 600.0);
+            }
             dlStats = DlStats();
+            if (trackMem()) {
+                const TrackStats& t = trackStats;
+                port_log("trackmem %d, per frame: %.0f of %.0f lists and %.0f of %.0f textures not looked at again, %.0f KB of textures hashed; "
+                         "%llu changes missed so far",
+                         trackMem(), t.listsSkipped / 600.0, t.lists / 600.0, t.texSkipped / 600.0, t.tex / 600.0, t.texHashed / 600.0 / 1024,
+                         (unsigned long long)t.missed);
+                u64 missed = t.missed;
+                trackStats = TrackStats();
+                trackStats.missed = missed;
+            } else {
+                port_log("perf: %.0f KB of textures hashed per frame", trackStats.texHashed / 600.0 / 1024);
+                trackStats = TrackStats();
+            }
         }
         // Lists not called for 10 s leave the display list cache.
         if (frameNumber % 120 == 0) {
+            std::fill(dlRecent.begin(), dlRecent.end(), DlRecent{});
             for (auto it = dlCache.begin(); it != dlCache.end();) {
                 std::vector<DlEntry>& ways = it->second.ways;
                 for (size_t i = 0; i < ways.size();) {
@@ -1097,6 +1505,13 @@ struct Recorder final : Backend {
             }
         }
         // Keep the texture cache bounded.
+#ifdef PORT_SP
+        // By size: the rule below let the textures of eight levels pile up
+        // until the SP had no memory left (the long test of 2026-12-17).
+        // Over the limit, those not drawn for 600 frames go, longest unseen
+        // first.  GALAXY_TEXKEEP=<MB>, 0: only the rule below.
+        if (frameNumber % 120 == 0) trimTextures();
+#endif
         if (texCache.size() > 1024) {  // a scene uses a few hundred
             for (auto it = texCache.begin(); it != texCache.end();) {
                 if (frameNumber - it->second.checkedFrame > 600) {
@@ -1152,34 +1567,55 @@ extern "C" void port_gx_release_kept_efb_copies(void) {
 }
 
 // Frame boundary: VI flip of a new XFB.
-extern "C" void port_gx_recorder_end_frame(void) {
-    PortHostAllocScope hostAlloc;
-    if (gpu::sRecorder && gpu::backend() == gpu::sRecorder) {
-        gpu::sRecorder->endFrame();
-    }
+extern "C" void __PortGXFifoFlush(void);
+void port_gx_in_order(std::function<void()> fn);  // gx_fifo.cpp
+
+// Frames the game has finished drawing, and frames the command processor has
+// finished recording (they differ while GX runs on its own thread).
+namespace gpu {
+std::atomic<uint64_t> gEndFramesAsked{0}, gEndFramesDone{0};
 }
 
-extern "C" void __PortGXFifoFlush(void);
+// The game step (counted by port_frame_should_draw) picture `number` shows.
+extern "C" uint64_t port_picture_step(uint64_t number) { return gpu::gPictureStep[number % 64].load(); }
+
+extern "C" void port_gx_recorder_end_frame(void) {
+    gpu::gEndFramesAsked++;
+    const uint64_t step = gpu::gGameStep.load();
+    port_gx_in_order([step] {
+        if (gpu::sRecorder) gpu::sRecorder->frameStep = step;
+        PortHostAllocScope hostAlloc;
+        if (gpu::sRecorder && gpu::backend() == gpu::sRecorder) {
+            gpu::sRecorder->endFrame();
+        }
+        gpu::gEndFramesDone++;
+    });
+}
 
 // Markers inserted by the game code (e.g. around 2D/HUD drawing).  Pending
 // FIFO commands are processed first so the marker lands after them.
 extern "C" void port_gx_marker(uint32_t kind) {
     __PortGXFifoFlush();
-    PortHostAllocScope hostAlloc;
-    if (gpu::sRecorder && gpu::backend() == gpu::sRecorder) {
-        gpu::sRecorder->cmds().push_back(gpu::CMD_MARKER);
-        gpu::sRecorder->cmds().push_back(kind);
-    }
+    port_gx_in_order([kind] {
+        PortHostAllocScope hostAlloc;
+        if (gpu::sRecorder && gpu::backend() == gpu::sRecorder) {
+            gpu::sRecorder->cmds().push_back(gpu::CMD_MARKER);
+            gpu::sRecorder->cmds().push_back(kind);
+        }
+    });
 }
 
 // The main 3D camera of the frame (see CMD_CAMERA).
 extern "C" void port_gx_camera(const float* camera) {
     __PortGXFifoFlush();
-    PortHostAllocScope hostAlloc;
-    if (gpu::sRecorder && gpu::backend() == gpu::sRecorder) {
-        gpu::WordBuffer& cmds = gpu::sRecorder->cmds();
-        cmds.push_back(gpu::CMD_CAMERA);
-        const uint32_t* w = (const uint32_t*)camera;
-        cmds.insert(cmds.end(), w, w + gpu::kCameraWords);
-    }
+    PortHostAllocScope hostAllocW;
+    std::vector<uint32_t> w((const uint32_t*)camera, (const uint32_t*)camera + gpu::kCameraWords);
+    port_gx_in_order([w] {
+        PortHostAllocScope hostAlloc;
+        if (gpu::sRecorder && gpu::backend() == gpu::sRecorder) {
+            gpu::WordBuffer& cmds = gpu::sRecorder->cmds();
+            cmds.push_back(gpu::CMD_CAMERA);
+            cmds.insert(cmds.end(), w.begin(), w.end());
+        }
+    });
 }

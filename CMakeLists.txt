@@ -8,8 +8,24 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 set(DECOMP ${CMAKE_SOURCE_DIR}/decomp)
 
+# Profile-guided builds: "generate" counts (GALAXY_PROFILE_OUT=<file> at run
+# time, platform/sp/prof_write.c), a .profdata file is used.
+set(GALAXY_PGO "" CACHE STRING "generate, or the .profdata file to build with")
+if(GALAXY_PGO STREQUAL "generate")
+  add_compile_options(-fprofile-generate "SHELL:-mllvm -disable-vp=true")
+elseif(GALAXY_PGO)
+  add_compile_options(-fprofile-use=${GALAXY_PGO} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin)
+endif()
+option(PORT_SP "Flat-screen Linux handheld build (RG34XX-SP): platform/sp, no VR" OFF)
+# The game's step is spread thinly over thousands of small functions in hundreds of files (a vector
+# product, "is this actor clipped"): optimised across files, the small ones go into their callers, and
+# every function is placed by how hot it is.  NOT FOR PLAY: a recorded run (RP1, galaxy125) was exact for
+# 50 s and then went another way, cause not found, and the game's step got hardly shorter.
+option(GALAXY_LTO "PORT_SP: optimise across source files" OFF)
 if(ANDROID)
   set(PORT_PLATFORM android)
+elseif(PORT_SP)
+  set(PORT_PLATFORM sp)
 else()
   set(PORT_PLATFORM desktop)
 endif()
@@ -97,11 +113,32 @@ set(PORT_COMMON_FLAGS
   -include ${CMAKE_SOURCE_DIR}/platform/include/port/compat.h
 )
 set(PORT_CXX_FLAGS -fno-exceptions -fno-rtti)
+if(PORT_SP)
+  # frame records on every function: the crash report walks them (platform/sp/sp_main.cpp)
+  if(GALAXY_LTO)
+    # (functions that call nothing go without: the report names them and their caller by pc and lr)
+    list(APPEND PORT_COMMON_FLAGS -fno-omit-frame-pointer -momit-leaf-frame-pointer -flto=thin -ffunction-sections -mno-outline-atomics)
+  else()
+    list(APPEND PORT_COMMON_FLAGS -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer)
+  endif()
+endif()
 set(PORT_C_FLAGS)
 
 add_library(decomp OBJECT ${GAME_SRCS} ${JSYSTEM_SRCS} ${NW4R_SRCS} ${SDK_SRCS})
 target_include_directories(decomp PRIVATE ${DECOMP_INCLUDES})
 target_compile_definitions(decomp PRIVATE ${PORT_DEFS})
+if(PORT_SP)
+  # The game's code leaves values unset and returns missing where the console did not mind; clang takes
+  # such paths for impossible and lets them run into whatever code comes next. Unset is zero, a missing
+  # return returns, and what is still impossible stops with a crash report (tools_fallthrough.py lists it).
+  target_compile_options(decomp PRIVATE -ftrivial-auto-var-init=zero -fno-strict-return
+    "SHELL:-mllvm -trap-unreachable" "SHELL:-mllvm -no-trap-after-noreturn")
+  if(GALAXY_LTO)
+    # Seen across files, clang can take more for granted: that a pointer used once is never null, so the
+    # game's later "if (p)" goes, and that every loop ends.  Neither holds for code written for the console.
+    target_compile_options(decomp PRIVATE -fno-delete-null-pointer-checks -fno-finite-loops)
+  endif()
+endif()
 target_compile_options(decomp PRIVATE ${PORT_COMMON_FLAGS} $<$<COMPILE_LANGUAGE:CXX>:${PORT_CXX_FLAGS}> $<$<COMPILE_LANGUAGE:C>:${PORT_C_FLAGS}>)
 
 # ---------------------------------------------------------------------------
@@ -110,6 +147,36 @@ target_compile_options(decomp PRIVATE ${PORT_COMMON_FLAGS} $<$<COMPILE_LANGUAGE:
 file(GLOB_RECURSE PLATFORM_SRCS CONFIGURE_DEPENDS
   ${CMAKE_SOURCE_DIR}/platform/src/*.c
   ${CMAKE_SOURCE_DIR}/platform/src/*.cpp)
+
+if(PORT_SP)
+  # The VR layer, the Quest's audio and the headless PNG renderer stay out; platform/sp has the flat frontend.
+  list(FILTER PLATFORM_SRCS EXCLUDE REGEX "/platform/src/xr/|/audio/aaudio_out\\.cpp$|/gx/headless_render\\.cpp$")
+  file(GLOB SP_SRCS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/platform/sp/*.cpp ${CMAKE_SOURCE_DIR}/platform/sp/*.c)
+  # One executable linked at the game library slot (0x98000000, port/port.h): the game's code and data get
+  # 32-bit addresses, as on the Quest where libgame.so is loaded there.
+  if(GALAXY_PGO STREQUAL "generate")
+    set_source_files_properties(${CMAKE_SOURCE_DIR}/platform/sp/prof_write.c PROPERTIES
+      COMPILE_DEFINITIONS GALAXY_PGO_GENERATE=1 COMPILE_OPTIONS -fno-profile-generate)
+  endif()
+  set_source_files_properties(${CMAKE_SOURCE_DIR}/platform/sp/glibc_compat.c PROPERTIES COMPILE_DEFINITIONS _GNU_SOURCE)
+  add_executable(galaxy $<TARGET_OBJECTS:decomp> ${PLATFORM_SRCS} ${SP_SRCS})
+  set_target_properties(galaxy PROPERTIES OUTPUT_NAME galaxy.aarch64 POSITION_INDEPENDENT_CODE OFF)
+  target_include_directories(galaxy PRIVATE ${DECOMP_INCLUDES})
+  target_compile_definitions(galaxy PRIVATE ${PORT_DEFS} PORT_PLATFORM_CODE=1 PORT_SP=1)
+  target_compile_options(galaxy PRIVATE ${PORT_COMMON_FLAGS} $<$<COMPILE_LANGUAGE:CXX>:${PORT_CXX_FLAGS}> $<$<COMPILE_LANGUAGE:C>:${PORT_C_FLAGS}>)
+  target_link_options(galaxy PRIVATE -no-pie -Wl,--image-base=0x98000000 -Wl,--error-limit=0 -Wl,--gc-sections
+    -Wl,-z,max-page-size=0x10000)
+  if(GALAXY_PGO STREQUAL "generate")
+    target_link_options(galaxy PRIVATE -Wl,-z,nostart-stop-gc)
+  endif()
+  if(GALAXY_LTO)
+    # The code is generated here, so the decomp's -mllvm switches (above) have to be given again.
+    target_link_options(galaxy PRIVATE -flto=thin -Wl,--thinlto-jobs=4 -Wl,--lto-O3
+      "LINKER:-mllvm,-trap-unreachable" "LINKER:-mllvm,-no-trap-after-noreturn")
+  endif()
+  target_link_libraries(galaxy PRIVATE SDL2 EGL GLESv2 pthread m dl rt)
+  return()
+endif()
 
 add_library(game SHARED $<TARGET_OBJECTS:decomp> ${PLATFORM_SRCS})
 target_include_directories(game PRIVATE ${DECOMP_INCLUDES})

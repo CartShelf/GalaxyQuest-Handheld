@@ -198,6 +198,14 @@ bool GameSystem::isPreparedReset() const {
     return isSystemWaitForReboot(this) || isSystemNormal(this) || mStationedArchiveLoader->isPreparedReset();
 }
 
+#ifdef TARGET_PC
+// ModelManager.cpp: what only a drawn picture needs waits until one is drawn.
+void port_view_collect_begin(bool late);
+void port_view_collect_end();
+void port_view_flush();
+extern "C" int port_watch_check(const char* where, const void* who);
+#endif
+
 void GameSystem::frameLoop() {
 #ifdef TARGET_PC
     port_perf_frame_begin();
@@ -224,12 +232,38 @@ void GameSystem::frameLoop() {
         MainLoopFramework::sManager->waitForRetrace();
         return;
     }
+    if (!port_frame_should_draw()) {
+        // GALAXY_FRAMESKIP: the logic steps, nothing is drawn (the screen
+        // keeps the last picture), as in the cutscene fast-forward above.
+        port_watch_check("start of an undrawn step", nullptr);
+        update();
+        port_watch_check("update", nullptr);
+        calcAnim();
+        port_watch_check("calcAnim", nullptr);
+        port_perf_frame_work_done();
+        MainLoopFramework::sManager->waitForRetrace();
+        return;
+    }
+#endif
+#ifdef TARGET_PC
+    port_watch_check("start of a drawn step", nullptr);
+    port_view_flush();
+    port_watch_check("late work", nullptr);
 #endif
     MainLoopFramework::sManager->beginRender();
     draw();
     MainLoopFramework::sManager->endRender();
+#ifdef TARGET_PC
+    port_watch_check("draw", nullptr);
+#endif
     update();
+#ifdef TARGET_PC
+    port_watch_check("update", nullptr);
+#endif
     calcAnim();
+#ifdef TARGET_PC
+    port_watch_check("calcAnim", nullptr);
+#endif
     mObjHolder->captureIfAllowForScreenPreserver();
     MainLoopFramework::sManager->endFrame();
 #ifdef TARGET_PC
@@ -322,7 +356,13 @@ void GameSystem::updateSceneController() {
 }
 
 void GameSystem::calcAnim() {
+#ifdef TARGET_PC
+    port_view_collect_begin(!mSceneController->isChangingScene());
+#endif
     mSceneController->calcAnimScene();
+#ifdef TARGET_PC
+    port_view_collect_end();
+#endif
 
     if (mSystemWipeHolder != nullptr) {
         mSystemWipeHolder->calcAnim();

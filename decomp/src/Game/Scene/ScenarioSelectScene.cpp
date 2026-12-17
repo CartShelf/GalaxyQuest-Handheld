@@ -123,6 +123,14 @@ void ScenarioSelectScene::calcViewAndEntry() {
     if (res) {
         OSLockMutex(&MR::MutexHolder< 0 >::sMutex);
         setupCameraMtx();
+#ifdef TARGET_PC
+        // The lists are otherwise only emptied in draw(), which a skipped
+        // picture (port_frame_should_draw) leaves out: the next update then
+        // entered the same models again, a packet linked to itself, and
+        // drawing the list never ended.
+        _20->frameInit();
+        _24->frameInit();
+#endif
         j3dSys.mDrawBuffer[0] = _20;
         j3dSys.mDrawBuffer[1] = _24;
         mScenarioLayout->calcViewAndEntryStarModel();

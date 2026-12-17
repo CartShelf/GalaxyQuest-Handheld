@@ -14,6 +14,9 @@ int port_use_game_heap(void);
 // True when p lies inside the emulated MEM1/MEM2 arenas that back the JKR heaps.
 int port_is_game_heap_ptr(const void* p);
 
+// True on an emulated game thread at all (os_thread.cpp; also declared in port/port.h).
+int port_is_game_thread(void);
+
 void* port_host_alloc(size_t size, int align);
 void port_host_free(void* p);
 

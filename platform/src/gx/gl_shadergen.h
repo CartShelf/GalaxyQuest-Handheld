@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include <string>
+#include <vector>
 
 namespace gpu {
 
@@ -33,7 +34,7 @@ struct ShaderUid {
     uint32_t iref;
     uint32_t indScale[2];
     uint32_t efbHasAlpha;
-    uint32_t hud;         // drawn into the HUD layer (no VR transform)
+    uint32_t hud;         // bit 0: drawn into the HUD layer (no VR transform); bit 1: kUidPixVary
     uint32_t zTex;        // BP 0xF5: Z texture type (bits 0-1) and op (bits 2-3)
     uint32_t cutaway;     // VR cutaway variant (see gpu::EyeView); has a discard
     uint32_t screenTexGens;  // bit n: texgen n maps positions to their screen position (VR: the eye's)
@@ -58,6 +59,40 @@ ShaderUid makeShaderUid(const uint32_t* bp, const uint32_t* xfRegs, uint32_t vtx
 
 std::string genVertexShader(const ShaderUid& uid);
 std::string genFragmentShader(const ShaderUid& uid);
+bool pixUniforms();  // pixel state as uniforms u_s<row>, set per batch
+// GALAXY_PIXUNI=2: draws that differ in their pixel state alone share a batch
+// again, drawn by the shader's variant with that state in varyings.
+bool pixMixed();
+enum : uint32_t { kUidPixVary = 2 };  // ShaderUid::hud bit: that variant
+// ShaderUid::hud bits 8-15: texture map n is sampled without a LOD bias,
+// because the texture sets none or has no smaller levels to choose from.
+enum : uint32_t { kUidNoBias = 0x100 };
+bool mapHasLodBias(const uint32_t* bp, uint32_t map);
+// GALAXY_MESHUNI=1: a static mesh with one position matrix has the same
+// matrices, lights and projection for all its vertices.  This hud bit marks
+// the shader's variant that takes them as uniforms, u_m[], set per mesh,
+// where the normal one looks them up in the data textures for each vertex.
+enum : uint32_t { kUidMesh = 0x10000 };
+// ShaderUid::postMtxInfo bit: the post matrix leaves the third coordinate at
+// 1, so the texture is sampled at the coordinate itself, without a divide at
+// every pixel (GALAXY_AFFINE).  A shader without the bit draws the same.
+enum : uint32_t { kPostKeepsOne = 0x200 };
+bool affineKeys();
+ShaderUid withoutAffine(ShaderUid uid);
+bool meshUniforms();
+struct MeshSlot {
+    enum Kind : uint8_t { Proj, Pos, Nrm, Light, Tex, Post } kind;
+    uint8_t index;  // Proj, Light: vec4 of that state; Pos, Nrm: row; Tex, Post: texgen * 3 + row
+};
+std::vector<MeshSlot> meshSlots(const ShaderUid& uid);  // what each entry of u_m[] holds
+// `uid` with none of its maps biased (most draws' shader).
+ShaderUid withoutLodBias(ShaderUid uid);
+// The numbers of PixelState `uid`'s fragment shader reads, 4 bits a row
+// (bit 0: x).  May name a few more than it does, never fewer.
+enum : uint32_t { kPixelRows = 27 };
+void usedPixelState(const ShaderUid& uid, uint8_t used[kPixelRows]);
+// SP: per-draw pixel state fetched in the vertex shader, passed flat (no-op elsewhere).
+void moveStateFetchesToVertex(std::string& vs, std::string& fs, bool uniforms);
 
 // Per-frame shader data (see gl_renderer.cpp).  Draws are batched, so
 // everything that varies per draw lives in storage buffers:

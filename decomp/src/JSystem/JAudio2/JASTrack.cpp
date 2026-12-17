@@ -744,6 +744,8 @@ int JASTrack::tickProc() {
     return 0;
 }
 
+extern "C" void port_log(const char* fmt, ...);
+
 s32 JASTrack::seqMain() {
     if (mIsStopped) {
         updateSeq(true, 1.0f);
@@ -752,6 +754,15 @@ s32 JASTrack::seqMain() {
     }
 
     f32 step = 1.0f;
+    // PORT: a play time that 1 no longer makes smaller (infinite, or past
+    // 2^24) held the whole game forever.
+    if (mPlaytime >= 100000.0f) {
+        port_log("audio guard: track %p play time %g, step %g (tempo %u, rate %g, timebase %u)", (void*)this, (double)mPlaytime,
+                 (double)mSampleInterval, (unsigned)mTempo, (double)mTempoRate, (unsigned)mTimebase);
+        mPlaytime = step;
+        updateTempo();
+        if (!(mSampleInterval < 100000.0f)) mSampleInterval = 0.0f;
+    }
     while (mPlaytime >= step) {
         mPlaytime -= step;
         if (tickProc() < 0) {

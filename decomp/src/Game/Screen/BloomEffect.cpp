@@ -79,12 +79,18 @@ void BloomEffect::preDraw() const {
         return;
     }
 
+#ifdef TARGET_PC
+    port_gx_marker(PORT_GX_MARK_GLOW_BEGIN);
+#endif
     {
         CopyFilterNegater copyFilterNegator;
         ImageEffectLocalUtil::capture(_24, 1, 0, GX_TF_RGBA8, false, 0);
     }
 
     MR::fillScreen(Color8(0, 0, 0, 0xFF).mGXColor);
+#ifdef TARGET_PC
+    port_gx_marker(PORT_GX_MARK_GLOW_SOURCES);
+#endif
     MR::loadViewMtx();
     MR::loadProjectionMtx();
     GXSetClipMode(GX_CLIP_ENABLE);
@@ -99,6 +105,9 @@ void BloomEffect::postDraw() const {
     GXSetCopyFilter(GX_FALSE, pRenderObj->sample_pattern, GX_FALSE, pRenderObj->vfilter);
 
     ImageEffectLocalUtil::capture(_28, 1, 0, GX_TF_RGB565, true, 0);
+#ifdef TARGET_PC
+    port_gx_marker(PORT_GX_MARK_BLOOM_BEGIN);
+#endif
     initDraw();
     GXSetCopyClear(Color8(0, 0, 0, 0xFF), 0xFFFFFF);
     drawTexture(_28, 4, 0, 0xFF, DrawType_0);
@@ -130,6 +139,9 @@ void BloomEffect::postDraw() const {
     drawTexture(_38, 4, 7, intensity, DrawType_1);
 
     ImageEffectLocalUtil::capture(_3C, 4, 7, GX_TF_RGB565, false, 0);
+#ifdef TARGET_PC
+    port_gx_marker(PORT_GX_MARK_BLOOM_END);
+#endif
     GXSetCopyFilter(GX_FALSE, pRenderObj->sample_pattern, GX_TRUE, pRenderObj->vfilter);
 
     drawTexture(_24, 1, 0, 0xFF, DrawType_0);

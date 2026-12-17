@@ -68,6 +68,7 @@ inline uint32_t vtxWords(uint32_t flags) {
 struct TexImage {
     uint32_t width = 0, height = 0, levels = 1;
     std::vector<uint32_t> rgba;  // all levels, level 0 first
+    uint8_t alphaLo = 0, alphaHi = 255;  // the range of its alpha, all levels
     uint64_t version = 0;        // bumped when the pixels change
     // Renderer-side upload state (render thread only).
     uint32_t glTex = 0;
@@ -78,6 +79,57 @@ struct TexImage {
 
 // GL objects released by other threads, deleted by the render thread.
 void queueGlTextureDelete(uint32_t tex);
+void queueGlBufferDelete(uint32_t buf);
+
+// A cached display list whose vertices stopped changing, kept on the GPU
+// (GALAXY_STATICGEO): one indexed triangle mesh instead of a copy of its
+// vertices in every frame.  All its draws share one draw record (a list of
+// draws alone loads no registers), passed in the batch's u_firstOrdinal.
+void queueArenaRelease(uint32_t arena);
+
+struct StaticMesh {
+    uint32_t flags = 0;  // vertex format (VtxFlags)
+    uint32_t draws = 0;  // GX draws it stands for
+    WordBuffer words;               // its vertices, duplicates merged
+    std::vector<uint16_t> indices;  // triangles
+    // Box round the vertices of each position matrix (~0u: the current one).
+    struct Bounds {
+        uint32_t mtx;
+        float lo[3], hi[3];
+    };
+    std::vector<Bounds> bounds;
+    uint8_t alphaLo[2] = {0, 0}, alphaHi[2] = {255, 255};  // the alpha of its vertex colours
+    // The mesh in pieces of kChunkTris triangles (GALAXY_MESHCHUNK; empty for
+    // small ones), each with its boxes and the vertices it uses.
+    enum : uint32_t { kChunkTris = 256 };
+    struct Chunk {
+        uint32_t first, count;        // indices
+        uint32_t minVertex, maxVertex;
+        uint32_t box, boxes;          // in chunkBounds
+    };
+    std::vector<Chunk> chunks;
+    std::vector<Bounds> chunkBounds;
+    // Render thread only.
+    mutable uint32_t vbo = 0, ibo = 0;
+    // In shared buffers (GALAXY_MESHARENA): which, and where in them.
+    mutable uint32_t arena = 0, baseVertex = 0, idxByte = 0;
+
+    ~StaticMesh() {
+        if (arena) {
+            queueArenaRelease(arena);
+            return;
+        }
+        queueGlBufferDelete(vbo);
+        queueGlBufferDelete(ibo);
+    }
+};
+
+// GALAXY_MESHCHUNK: only the pieces of a mesh that are in view are drawn.
+uint32_t meshChunks();
+// Smallest list kept on the GPU, in KB of vertices (0: off).
+uint32_t staticGeoKB();
+// Draw record in u_firstOrdinal itself instead of through vtxRec[].
+enum : uint32_t { kMeshRecord = 0x80000000u };
 
 enum Cmd : uint32_t {
     CMD_XF = 1,        // addr, count, values[count]
@@ -87,6 +139,7 @@ enum Cmd : uint32_t {
     CMD_TEX_EFB,       // unit (| 0x100: a kept copy, port_gx_keep_efb_copy), EFB copy id, width, height, destination address
     CMD_EFB_COPY,      // copy id, BP 0x49, 0x4A, 0x4B, 0x4D, 0x4E, 0x4F, 0x50, 0x51, 0x52
     CMD_MARKER,        // kind
+    CMD_MESH,          // index into Frame::meshes
     CMD_CAMERA,        // 33 words: view[12] (world->view, 3x4 rows), pos[3], watch[3], up[3], watchUp[3], fovy, flags, aspect, player[3], playerUp[3]
 };
 
@@ -102,6 +155,14 @@ enum Marker : uint32_t {
     MARK_SCENE_DEPTH = 7,
     MARK_POINTER_BEGIN = 8,
     MARK_POINTER_END = 9,
+    MARK_SILHOUETTE = 10,
+    MARK_SHADOWTEX_BEGIN = 11,
+    MARK_SHADOWTEX_END = 12,
+    MARK_INDIRECT_COPY = 13,
+    MARK_BLOOM_BEGIN = 14,
+    MARK_BLOOM_END = 15,
+    MARK_GLOW_BEGIN = 16,
+    MARK_GLOW_SOURCES = 17,
 };
 
 struct Frame {
@@ -115,6 +176,7 @@ struct Frame {
     WordBuffer cmds;
     WordBuffer verts;
     std::vector<std::shared_ptr<TexImage>> textures;
+    std::vector<std::shared_ptr<const StaticMesh>> meshes;
     uint64_t number = 0;
     uint32_t xfbCopies = 0;  // EFB->XFB copies in this frame
     uint32_t draws = 0;
@@ -123,6 +185,7 @@ struct Frame {
         cmds.clear();
         verts.clear();
         textures.clear();
+        meshes.clear();
         xfbCopies = 0;
         draws = 0;
     }

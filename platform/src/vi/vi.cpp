@@ -44,7 +44,13 @@ static void raiseRetrace() {
 // Implemented by the renderer: show the frame the game copied to `xfb`.
 extern "C" void port_gx_present_xfb(void* xfb, int black);
 
+// While a level loads on a warm SP: the game's threads, which share one
+// processor, stand still this long at every retrace (port_vi_set_rest).
+static std::atomic<int> sRestMs{0};
+extern "C" void port_vi_set_rest(int ms) { sRestMs.store(ms); }
+
 static void viIrq() {
+    if (int ms = sRestMs.load()) port_host_sleep_ns(ms * 1000000ll);
     sRetraceCount++;
     if (sPreCb) {
         sPreCb(sRetraceCount);
@@ -61,11 +67,13 @@ static void viIrq() {
     OSWakeupThread(&sRetraceQueue);
 }
 
+// The free clock's period; port_vi_set_rate lowers it (the SP heat guard).
+static std::atomic<int64_t> sClockPeriod{16683350};  // ns (1001/60000 s, NTSC / EURGB60)
+
 static void viClock() {
-    // NTSC / EURGB60 field rate.
-    const int64_t period = 16683350;  // ns (1001/60000 s)
-    int64_t next = port_host_time_ns() + period;
+    int64_t next = port_host_time_ns() + sClockPeriod.load();
     for (;;) {
+        const int64_t period = sClockPeriod.load();
         int64_t now = port_host_time_ns();
         if (next > now) {
             port_host_sleep_ns(next - now);
@@ -101,6 +109,14 @@ void port_set_paused(int paused) {
 }
 
 int port_is_paused(void) { return sPaused.load(); }
+
+// Retraces per second of the free clock (59.94 normally); a lower rate runs
+// the game slower and cooler.
+void port_vi_set_rate(double hz) {
+    if (hz < 10.0) hz = 10.0;
+    if (hz > 59.94) hz = 59.94;
+    sClockPeriod.store((int64_t)(1000000000.0 / hz));
+}
 
 void VIInit(void) {
     if (sInited) {

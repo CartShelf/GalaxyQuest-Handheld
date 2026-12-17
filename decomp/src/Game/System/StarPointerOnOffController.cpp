@@ -39,6 +39,9 @@ StarPointerOnOffController::StarPointerOnOffController() : NerveExecutor("\x83\x
 
 void StarPointerOnOffController::update() {
     updateMode();
+#ifdef TARGET_PC
+    port_pointer_mode(mMode);
+#endif
     for (s32 idx = 0; idx < StarPointerMode_Count; idx++) {
         mRequested[idx] = false;
     }

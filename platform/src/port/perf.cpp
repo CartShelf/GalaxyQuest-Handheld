@@ -23,6 +23,8 @@ struct Stat {
 
 std::mutex sLock;
 Stat sWork, sRecord, sPrepare, sRenderCpu, sUpload, sGpuWait;
+Stat sView;  // model display lists and view matrices, only of use to a drawn picture
+int64_t sViewThisFrame = 0;
 unsigned sFrames = 0, sRenderFrames = 0;
 int64_t sFrameStart = 0, sRecordThisFrame = 0, sWindowStart = 0;
 // Read on first use: the VR app sets debug variables after the library loads.
@@ -43,6 +45,10 @@ void report(int64_t now) {
             port_log("perf: GPU finished %.1f ms avg %.1f max after the render thread's submission", sGpuWait.avg(), sGpuWait.max);
         }
     }
+    if (alwaysLog()) {
+        port_log("perf: models made ready to draw %.2f ms avg %.2f max an update", sView.avg(), sView.max);
+    }
+    sView = Stat();
     sWork = sRecord = sPrepare = sRenderCpu = sUpload = sGpuWait = Stat();
     sFrames = sRenderFrames = 0;
     sWindowStart = now;
@@ -58,6 +64,7 @@ void port_perf_frame_begin(void) {
     if (!sWindowStart) sWindowStart = now;
     sFrameStart = now;
     sRecordThisFrame = 0;
+    sViewThisFrame = 0;
 }
 
 void port_perf_frame_work_done(void) {
@@ -66,6 +73,7 @@ void port_perf_frame_work_done(void) {
     if (sFrameStart) {
         sWork.add((now - sFrameStart) / 1e6);
         sRecord.add(sRecordThisFrame / 1e6);
+        sView.add(sViewThisFrame / 1e6);
         sFrames++;
     }
     if (now - sWindowStart >= 10000000000ll) {
@@ -77,6 +85,10 @@ void port_perf_record(int64_t ns) {
     std::lock_guard<std::mutex> lock(sLock);
     sRecordThisFrame += ns;
 }
+
+// Game thread only (ModelManager.cpp).
+int port_perf_view_on(void) { return alwaysLog(); }
+void port_perf_view(int64_t ns) { sViewThisFrame += ns; }
 
 void port_perf_prepare(int64_t ns) {
     std::lock_guard<std::mutex> lock(sLock);

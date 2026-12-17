@@ -5,6 +5,7 @@
 // same pages, so game code that does address arithmetic on "physical" or
 // "uncached" addresses keeps working, and every game pointer fits in 32 bits.
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -202,15 +203,64 @@ void* OSInitAlloc(void* arenaStart, void* arenaEnd, int maxHeaps) {
 }
 
 // Cache maintenance is meaningless on the host.
-void DCFlushRange(void*, u32) {}
-void DCFlushRangeNoSync(void*, u32) {}
-void DCStoreRange(void*, u32) {}
-void DCStoreRangeNoSync(void*, u32) {}
-void DCInvalidateRange(void*, u32) {}
+// The game calls it where it changed memory the GPU reads, though, which the
+// recorder uses to know what it need not look at again (GALAXY_TRACKMEM):
+// each call stamps the blocks it covers with the current epoch.
+static std::atomic<u32> sTouch4K[0x20000000u >> 12];
+static std::atomic<u32> sTouch512[0x20000000u >> 9];
+static std::atomic<u32> sTouchEpoch{1};
+
+void port_mem_touch(const void* p, size_t n) {
+#ifdef PORT_SP
+    static const bool on = !getenv("GALAXY_TRACKMEM") || atoi(getenv("GALAXY_TRACKMEM")) != 0;
+#else
+    static const bool on = getenv("GALAXY_TRACKMEM") && atoi(getenv("GALAXY_TRACKMEM")) != 0;
+#endif
+    uintptr_t a = (uintptr_t)p;
+    if (!on || !n || a >= 0x100000000ull || n > 0x20000000u) return;
+    u32 lo = (u32)a & 0x1FFFFFFFu;
+    u32 hi = lo + (u32)n - 1;
+    if (hi > 0x1FFFFFFFu) hi = 0x1FFFFFFFu;
+    // What was written before this call is visible to whoever reads a later
+    // epoch than the stamp.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    u32 e = sTouchEpoch.load(std::memory_order_relaxed);
+    for (u32 b = lo >> 9; b <= hi >> 9; b++) sTouch512[b].store(e, std::memory_order_release);
+    for (u32 b = lo >> 12; b <= hi >> 12; b++) sTouch4K[b].store(e, std::memory_order_release);
+}
+
+// Ends the current epoch and returns it: memory read from now on holds all
+// that was stamped with it or before.
+u32 port_mem_epoch_next(void) { return sTouchEpoch.fetch_add(1, std::memory_order_seq_cst); }
+
+// Whether any of the range was stamped after `epoch`.
+int port_mem_touched_since(const void* p, size_t n, u32 epoch) {
+    uintptr_t a = (uintptr_t)p;
+    if (!n) return 0;
+    if (a >= 0x100000000ull) return 1;
+    u32 lo = (u32)a & 0x1FFFFFFFu, hi = lo + (u32)n - 1;
+    for (u32 b = lo >> 12; b <= hi >> 12; b++) {
+        if (sTouch4K[b].load(std::memory_order_acquire) <= epoch) continue;
+        u32 s = b << 3, e = s + 7;
+        if (s < lo >> 9) s = lo >> 9;
+        if (e > hi >> 9) e = hi >> 9;
+        for (; s <= e; s++) {
+            if (sTouch512[s].load(std::memory_order_acquire) > epoch) return 1;
+        }
+    }
+    return 0;
+}
+
+void DCFlushRange(void* p, u32 n) { port_mem_touch(p, n); }
+void DCFlushRangeNoSync(void* p, u32 n) { port_mem_touch(p, n); }
+void DCStoreRange(void* p, u32 n) { port_mem_touch(p, n); }
+void DCStoreRangeNoSync(void* p, u32 n) { port_mem_touch(p, n); }
+void DCInvalidateRange(void* p, u32 n) { port_mem_touch(p, n); }
 void DCZeroRange(void* addr, u32 nBytes) {
     uintptr_t a = (uintptr_t)addr & ~(uintptr_t)31;
     uintptr_t e = ((uintptr_t)addr + nBytes + 31) & ~(uintptr_t)31;
     memset((void*)a, 0, e - a);
+    port_mem_touch((void*)a, e - a);
 }
 void ICInvalidateRange(void*, u32) {}
 void ICFlashInvalidate(void) {}

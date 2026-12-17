@@ -18,6 +18,11 @@ extern "C" {
 // SC (system configuration)
 // ---------------------------------------------------------------------------
 u8 SCGetAspectRatio(void) { return 1; }     // 16:9
+static float sScreenAspect = 16.0f / 9.0f;  // the wide screen's own aspect (port/compat.h)
+float port_screen_aspect(void) { return sScreenAspect; }
+void port_set_screen_aspect(float aspect) {
+    if (aspect > 1.0f && aspect < 3.0f) sScreenAspect = aspect;
+}
 u8 SCGetEuRgb60Mode(void) { return 1; }     // 60 Hz
 // A language the disc has texts in: the one of the `language` setting, or
 // the disc's own first one (dvd.cpp).

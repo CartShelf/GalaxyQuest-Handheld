@@ -8,6 +8,7 @@
 //   release halt    -> with the last voices released: one sub-frame mixed, then 0xDCD10004,0xF355FF00
 //   0x81/0x8E etc.  -> 0xDCD10004, 0xF355<word0 >> 16> (DspFinishWork)
 // Mixing is delegated to port_dsp_mix_frame (silence until the mixer lands).
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,6 +48,9 @@ static u16 sMixerLevel = 0x4000;
 extern "C" u32 port_dsp_varam_base(void) { return sVaramBase; }
 
 static void queueMail(u32 a, u32 b) {
+    // Called on the game's audio thread: the deque's nodes come from the host heap, never from that thread's
+    // current JKR heap (libstdc++ adds a node every 128 mails; the audio heap ran out, galaxy5 swap1 run).
+    PortHostAllocScope scope;
     std::lock_guard<std::mutex> lk(sMailMutex);
     sMailFromDsp.push_back(a);
     sMailFromDsp.push_back(b);
@@ -164,7 +168,10 @@ void DSPSendMailToDSP(u32 mail) {
         sWaitingCount = false;
         return;
     }
-    sPacket.push_back(mail);
+    {
+        PortHostAllocScope scope;  // (as queueMail)
+        sPacket.push_back(mail);
+    }
     if (sPacket.size() >= sPacketExpected) {
         sWaitingCount = true;
         executePacket();
@@ -218,7 +225,11 @@ static void aiIrq() {
 // a block per interrupt).  A new block starts whenever the device has less
 // than kTarget queued, so the device's clock paces the game's audio; without
 // a device, a timer does.
+// The stuck-thread report (sp_main.cpp): two seconds without one new block.
+extern "C" void __attribute__((weak)) port_report_stuck(const char*) {}
+
 static void aiClock() {
+    pthread_setname_np(pthread_self(), "ai-clock");
     // The game answers an interrupt from its audio thread, which only gets
     // the CPU at the running thread's next safe point, sometimes 10-20 ms
     // later.  The queued audio covers that.
@@ -229,7 +240,7 @@ static void aiClock() {
     const int64_t kLow = 8000000;
     int64_t next = port_host_time_ns();  // start of the next block (timer pacing)
     u32 answered = sDmaLatched.load();
-    u32 blocks = 0, late = 0;
+    u32 blocks = 0, late = 0, stuckBlocks = 0;
     int64_t reportAt = next + 10000000000ll, minQueued = INT64_MAX, maxQueued = -1;
     static const bool logAlways = getenv("PETARI_AUDIOLOG") != nullptr;
     for (;;) {
@@ -260,6 +271,9 @@ static void aiClock() {
                 continue;
             }
             late++;
+            if (++stuckBlocks == 110) port_report_stuck("no new sound for two seconds");
+        } else {
+            stuckBlocks = 0;
         }
         answered = sDmaLatched.load();
         u32 addr = sDmaAddr.load();

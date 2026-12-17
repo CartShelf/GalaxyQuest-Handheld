@@ -124,6 +124,8 @@ void JASOscillator::release() {
     update();
 }
 
+extern "C" void port_log(const char* fmt, ...);
+
 void JASOscillator::update() {
     if (_1C == 4) {
         s32 x = mDirectRelease & 0x3FFF;
@@ -146,7 +148,14 @@ void JASOscillator::update() {
         return;
     }
 
+    u32 steps = 0;
     while (_04 >= psVar1[_14]._2) {
+        // PORT: a table that loops over points of no length held the whole game forever; hold the value.
+        if (++steps > 10000) {
+            port_log("audio guard: envelope table %p loops without time at point %u (time %g)", (void*)psVar1, (unsigned)_14, (double)_04);
+            _1C = 2;
+            return;
+        }
         _04 -= psVar1[_14]._2;
         _08 = _10;
         _14++;

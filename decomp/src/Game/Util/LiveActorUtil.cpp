@@ -1148,10 +1148,16 @@ namespace MR {
     }
 
     void setBinderIgnoreMovingCollision(LiveActor* pActor) {
+#ifdef TARGET_PC
+        // Bit 0x80 is _0 in CodeWarrior's allocation (see
+        // validateExCollisionParts); here it is none of the flags.
+        pActor->mBinder->_1EC._0 = false;
+#else
         s8* pFlags = (s8*)&pActor->mBinder->_1EC;
         s32 flags = *pFlags;
         flags &= 0xFFFFFF7F;
         *pFlags = flags;
+#endif
     }
 
     LiveActorGroup* joinToGroup(LiveActor* pActor, const char* pGroupName) {

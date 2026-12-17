@@ -26,6 +26,13 @@ public:
     }
 
     bool isSomething() const {
+#ifdef TARGET_PC
+        // GALAXY_NOFX=1 (test): bloom, depth of field and screen blur are
+        // not drawn (their full-screen passes cost the SP's GPU most).
+        if (port_image_effects_off()) {
+            return false;
+        }
+#endif
         return _C || _D;
     }
 

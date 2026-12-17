@@ -256,7 +256,9 @@ s32 JASChannel::initialUpdateDSPChannel(JASDsp::TChannel* i_channel) {
     }
     mVibrate.resetCounter();
     mTremolo.resetCounter();
-    u16 mixer_volume[6];
+    // PORT: the auto mixer sets none of these. Passing them unset is undefined, and clang
+    // dropped the rest of the function: the first such sound froze the whole game.
+    u16 mixer_volume[6] = {};
     updateEffectorParam(i_channel, mixer_volume, effect_params);
     for (u8 i = 0; i < 6; i++) {
         i_channel->setMixerInitVolume(i, mixer_volume[i]);
@@ -327,7 +329,9 @@ s32 JASChannel::updateDSPChannel(JASDsp::TChannel* i_channel) {
         }
     }
 
-    u16 mixer_volume[6];
+    // PORT: the auto mixer sets none of these. Passing them unset is undefined, and clang
+    // dropped the rest of the function: the first such sound froze the whole game.
+    u16 mixer_volume[6] = {};
     updateEffectorParam(i_channel, mixer_volume, effect_params);
     for (u8 i = 0; i < 6; i++) {
         i_channel->setMixerVolume(i, mixer_volume[i]);

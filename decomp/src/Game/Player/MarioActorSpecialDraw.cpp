@@ -19,6 +19,22 @@
 #include <revolution/gx/GXFrameBuf.h>
 #include <revolution/gx/GXPixel.h>
 #include <revolution/os.h>
+#ifdef TARGET_PC
+#include "port/heap_routing.h"
+
+namespace {
+    // The picture the two screen wobbles read.  It outlives the scene, so it
+    // must not come from a scene's heap.
+    u8* wobbleImage(u16 width, u16 height) {
+        static u8* image = nullptr;
+        if (image == nullptr) {
+            PortHostAllocScope host;
+            image = static_cast< u8* >(port_host_alloc(GXGetTexBufferSize(width, height, GX_TF_RGB565, GX_FALSE, 0), 32));
+        }
+        return image;
+    }
+}  // namespace
+#endif
 
 void MarioActorSpecialDraw_FORCE_MATCH_SDATA2() {
     (void)1.0f;
@@ -555,6 +571,51 @@ void MarioActor::drawSpinInhibit() const {
 }
 
 void MarioActor::drawColdWaterDamage() const {
+#ifdef TARGET_PC
+    // The original copies the screen in 115 strips of 4 rows, each strip
+    // before it is drawn over, to save memory.  A tiled GPU ends and restarts
+    // its pass for every copy (70-120 ms a picture on the SP), so the screen
+    // is copied once here; every row still reads the untouched picture and
+    // moves by the same amount.
+    const u16 width = MR::getFrameBufferWidth();
+    const u16 height = MR::getScreenHeight();
+    u8* image = wobbleImage(width, height);
+    GXDrawDone();
+    GXTexModeSync();
+    GXPixModeSync();
+    TDDraw::setup(1, 0, 2);
+    GXSetTexCopyDst(width, height, GX_TF_RGB565, GX_FALSE);
+    GXSetTexCopySrc(0, 0, width, height);
+    GXCopyTex(image, GX_FALSE);
+    GXTexModeSync();
+    GXPixModeSync();
+    GXTexObj texture;
+    GXInitTexObj(&texture, image, width, height, GX_TF_RGB565, GX_CLAMP, GX_CLAMP, GX_FALSE);
+    GXLoadTexObj(&texture, GX_TEXMAP0);
+    f32 frequency = 89.0f * MR::sin((TWO_PI * mMario->mSwim->mColdWaterDamageInterval) / 120.0f);
+
+    if (frequency > 0.0f) {
+        frequency = 0.0f;
+    }
+
+    const f32 screenWidth = MR::getScreenWidth();
+    for (u32 row = 0; row < height; row++) {
+        const f32 offset = 5.0f * MR::sin(2.0f * (((_37C + row * frequency) / height) * JGeometry::TUtil< f32 >::PI()));
+        const f32 top = static_cast< f32 >(row) / height;
+        const f32 bottom = static_cast< f32 >(row + 1) / height;
+        GXBegin(GX_TRIANGLESTRIP, GX_VTXFMT0, 4);
+        GXPosition3f32(offset, row, 0.0f);
+        GXTexCoord2f32(0.0f, top);
+        GXPosition3f32(offset + screenWidth, row, 0.0f);
+        GXTexCoord2f32(1.0f, top);
+        GXPosition3f32(offset, row + 1, 0.0f);
+        GXTexCoord2f32(0.0f, bottom);
+        GXPosition3f32(offset + screenWidth, row + 1, 0.0f);
+        GXTexCoord2f32(1.0f, bottom);
+        GXEnd();
+    }
+    GXDrawDone();
+#else
     u32 next;
     u32 stripHeight = 4;
     GXTexObj textures[2];
@@ -601,6 +662,7 @@ void MarioActor::drawColdWaterDamage() const {
     }
 
     GXDrawDone();
+#endif
 }
 
 void MarioActor::setRasterScroll(s32 i1, s32 i2, s32 i3) {
@@ -643,7 +705,7 @@ void MarioActor::drawRasterScroll(f32 amplitude, s16 period, f32 wavelength) con
     // textured strip; the same geometry then works for every eye/scale.
     const u16 width = MR::getFrameBufferWidth();
     const u16 height = MR::getScreenHeight();
-    static u8* image = new (0x20) u8[GXGetTexBufferSize(width, height, GX_TF_RGB565, GX_FALSE, 0)];
+    u8* image = wobbleImage(width, height);
     GXDrawDone();
     GXTexModeSync();
     GXPixModeSync();

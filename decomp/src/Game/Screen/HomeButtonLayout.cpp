@@ -72,7 +72,7 @@ void HomeButtonMenuContext::initHomeButtonInfo() {
     mHomeButtonInfo->sound_callback = &::SoundCallback;
     mHomeButtonInfo->backFlag = 0;
     mHomeButtonInfo->cursor = 0;
-    mHomeButtonInfo->adjust.x = 832.0f / 608.0f;
+    mHomeButtonInfo->adjust.x = MR::getScreenWidth() / 608.0f;
     mHomeButtonInfo->adjust.y = 1.0f;
     mHomeButtonInfo->frameDelta = 1.0f;
 }

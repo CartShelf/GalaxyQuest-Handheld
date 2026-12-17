@@ -12,10 +12,38 @@
 // Declare the C library's printf family (including bionic's FORTIFY inline
 // wrappers) before the renames below, so the macros only affect game code.
 #include <stdio.h>
+#if defined(__GLIBC__)
+// glibc: its wide-string functions declared before the renames below (libstdc++'s <cwchar> brings them
+// into std by name).
+#include <wchar.h>
+// headers bionic + libc++ bring in along the way and libstdc++ does not
+#include <float.h>
+#include <limits.h>
+// bionic names the AAPCS64 va_list type __va_list (JUTAssert.hpp spells it so)
+typedef va_list __va_list;
+#ifdef __cplusplus
+// libstdc++'s <cstdio> and <cwchar> #undef the C library names (sprintf, wcslen...) before bringing them into
+// std: included here, before the renames below, so a later include of theirs can't take the renames away
+// (the game then printed "(null)" where MSL prints nothing, and LayoutHolder found no folders).
+#include <cstdio>
+#include <string>  // std::to_string calls std::vsnprintf: parsed before the renames, with the C library's
+#include <cwchar>
+#endif
+#endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+// ---------------------------------------------------------------------------
+// The wide screen's aspect (width / height) the game lays out its view and
+// HUD for while the console is set to widescreen: 16:9 by default (the
+// Quest), the frontend's screen otherwise (3:2 on the RG34XX-SP).
+// MR::getScreenWidth() follows it (832 layout units at 16:9, as on the
+// console; 684 at 3:2).  platform/src/sdk/stubs_misc.cpp.
+// ---------------------------------------------------------------------------
+float port_screen_aspect(void);
+void port_set_screen_aspect(float aspect);
 
 // ---------------------------------------------------------------------------
 // 16-bit wide strings.  CodeWarrior's wchar_t is 16 bits and the game stores
@@ -70,6 +98,8 @@ void port_gx_release_kept_efb_copies(void);
 // Frame-time statistics (see port/port.h).
 void port_perf_frame_begin(void);
 void port_perf_frame_work_done(void);
+int port_frame_should_draw(void);  // GALAXY_FRAMESKIP (gl_renderer.cpp)
+int port_image_effects_off(void);  // GALAXY_NOFX=1 (gl_renderer.cpp)
 void port_gx_camera(const float* camera);  // PORT_GX_CAMERA_WORDS words
 // Called where the game steers with the Wii remote's tilt (Star Ball, Ray
 // surfing).  While it keeps being called, the controller's orientation feeds
@@ -87,6 +117,14 @@ void port_input_use_tilt(float neutralPitchDeg);
 #define PORT_GX_MARK_SCENE_DEPTH 7  // the 3D scene's depth is complete (image effects and a Z clear follow)
 #define PORT_GX_MARK_POINTER_BEGIN 8  // the pointer's 2D cursor (inside the HUD markers)
 #define PORT_GX_MARK_POINTER_END 9
+#define PORT_GX_MARK_SILHOUETTE 10  // next: a copy of the screen's alpha and the one draw that reads it (fillSilhouetteColor)
+#define PORT_GX_MARK_SHADOWTEX_BEGIN 11  // the player's shadow shape, drawn in a corner's alpha and copied out
+#define PORT_GX_MARK_SHADOWTEX_END 12
+#define PORT_GX_MARK_BLOOM_BEGIN 14  // the glow's blur steps, drawn in parts of the screen and copied out
+#define PORT_GX_MARK_BLOOM_END 15
+#define PORT_GX_MARK_GLOW_BEGIN 16  // next: the screen is kept in a copy and filled with black for the glow's sources
+#define PORT_GX_MARK_GLOW_SOURCES 17  // next: the glow's sources, then a copy of them that clears the screen
+#define PORT_GX_MARK_INDIRECT_COPY 13  // next: the per-frame screen copy for refracting surfaces, often unread
 #define PORT_GX_CAMERA_WORDS 33
 // Word 25 of the camera record: presentation hints.
 #define PORT_GX_CAMERA_DIORAMA 1     // gameplay: show the scene as a VR diorama
@@ -188,6 +226,10 @@ void port_vr_pause_menu(int selecting);
 #define PORT_SKIP_DEMO 4     // an in-engine cutscene
 #define PORT_SKIP_TALK 5     // a dialogue outside a cutscene (most people's talk)
 void port_skip_context(int kind);
+
+// The star pointer's mode (StarPointerModeEnum), reported by the game each update.
+void port_pointer_mode(int mode);
+int port_pointer_mode_get(void);
 int port_skip_take(int kind);
 int port_skip_fast_forwarding(void);
 int port_skip_interrupt(void);

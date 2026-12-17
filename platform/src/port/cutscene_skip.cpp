@@ -96,7 +96,15 @@ extern "C" {
 
 void port_skip_set_hold_seconds(float seconds) { sHoldSeconds = seconds; }
 
+static std::atomic<int> sPointerMode{-1};
+void port_pointer_mode(int mode) { sPointerMode.store(mode, std::memory_order_relaxed); }
+int port_pointer_mode_get(void) { return sPointerMode.load(std::memory_order_relaxed); }
+
+static std::atomic<int> sSceneKind{PORT_SKIP_NONE};
+int port_scene_kind(void) { return sSceneKind.load(std::memory_order_relaxed); }
+
 void port_skip_context(int kind) {
+    sSceneKind.store(kind, std::memory_order_relaxed);
     int64_t now = port_host_time_ns();
     bool held = port_input_real_a() != 0;
     bool resumed = contextStale(now);  // first update of a scene, or after a stall
@@ -172,6 +180,12 @@ void port_skip_context(int kind) {
         sPendingAt = now;
     }
     sSkips.fetch_add(1);
+}
+
+// How long ago the game last played a step of a scene (a level loads meanwhile).
+int64_t port_scene_idle_ns(void) {
+    int64_t at = sContextAt.load();
+    return at ? port_host_time_ns() - at : 0;
 }
 
 int port_skip_take(int kind) {

@@ -1,4 +1,7 @@
 #include "Game/LiveActor/LiveActor.hpp"
+#ifdef TARGET_PC
+#include <cstring>
+#endif
 #include "Game/AudioLib/AudAnmSoundObject.hpp"
 #include "Game/LiveActor/ActorAnimKeeper.hpp"
 #include "Game/LiveActor/ActorLightCtrl.hpp"
@@ -161,6 +164,37 @@ void LiveActor::movement() {
     MR::requestCalcActorShadow(this);
 }
 
+#ifdef TARGET_PC
+// ModelManager.cpp: done at once, or noted down until a picture is drawn.
+void port_view_anim(ModelManager* pManager, bool late);
+void port_view_calc(ModelManager* pManager, bool late);
+
+extern "C" void* const _ZTV9LiveActor[];
+extern "C" void* const _ZTV10PartsModel[];
+
+namespace {
+    // Whether a virtual function is LiveActor's or PartsModel's own.  Actors
+    // with one of their own (Mario, mirrors, ...) may go on working on the
+    // material lists and matrices right after it, so theirs never wait.
+    bool isPlain(const LiveActor* pActor, void (LiveActor::*func)()) {
+        // Itanium ABI on AArch64: a virtual member pointer holds the offset
+        // of the function in the table.
+        size_t words[2];
+        static_assert(sizeof(words) == sizeof(func));
+        memcpy(words, &func, sizeof(words));
+        void* const* table;
+        memcpy(&table, static_cast< const void* >(pActor), sizeof(table));
+        void* own = table[words[0] / sizeof(void*)];
+        size_t slot = 2 + words[0] / sizeof(void*);
+        return own == _ZTV9LiveActor[slot] || own == _ZTV10PartsModel[slot];
+    }
+
+    bool mayWait(const LiveActor* pActor) {
+        return isPlain(pActor, &LiveActor::calcAnim) && isPlain(pActor, &LiveActor::calcViewAndEntry);
+    }
+}  // namespace
+#endif
+
 void LiveActor::calcAnim() {
     if (mFlag.mIsNoCalcAnim) {
         return;
@@ -182,7 +216,11 @@ void LiveActor::calcAnmMtx() {
 
     MR::getJ3DModel(this)->setBaseScale(mScale);
     calcAndSetBaseMtx();
+#ifdef TARGET_PC
+    port_view_anim(mModelManager, mayWait(this));
+#else
     mModelManager->calcAnim();
+#endif
 }
 
 void LiveActor::calcViewAndEntry() {
@@ -198,7 +236,11 @@ void LiveActor::calcViewAndEntry() {
         return;
     }
 
+#ifdef TARGET_PC
+    port_view_calc(mModelManager, mayWait(this));
+#else
     mModelManager->calcView();
+#endif
 }
 
 bool LiveActor::receiveMessage(u32 msg, HitSensor* pSender, HitSensor* pReceiver) {

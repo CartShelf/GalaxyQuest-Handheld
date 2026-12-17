@@ -12,6 +12,10 @@ extern "C" {
 // Logging
 // ---------------------------------------------------------------------------
 void port_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+// Memory the GPU reads was written (os_mem.cpp; the game's DC* calls, file reads).
+void port_mem_touch(const void* p, size_t n);
+unsigned int port_mem_epoch_next(void);
+int port_mem_touched_since(const void* p, size_t n, unsigned int epoch);
 void port_fatal(const char* fmt, ...) __attribute__((format(printf, 1, 2), noreturn));
 // Also write the log to this file, keeping the previous one as <path>.prev.
 void port_log_file(const char* path);
@@ -143,6 +147,7 @@ void port_input_set_camera_turn(float push, float radPerSecond);
 
 // Frame-time statistics (platform/src/port/perf.cpp), logged every 10 s.
 void port_perf_frame_begin(void);      // the game thread starts a frame
+int port_frame_should_draw(void);    // GALAXY_FRAMESKIP: draw this update? (gl_renderer.cpp)
 void port_perf_frame_work_done(void);  // ... and waits for the retrace
 void port_perf_record(int64_t ns);     // GX command recording, game thread
 void port_perf_prepare(int64_t ns);    // a frame prepared for the renderer

@@ -109,7 +109,15 @@ namespace MR {
     }
 
     s32 getScreenWidth() {
-        return isScreen16Per9() ? 832 : 608;
+        if (!isScreen16Per9()) {
+            return 608;
+        }
+        // the console's 832 at 16:9; other wide screens: 608 (4:3) widened to their aspect, kept even
+        f32 aspect = port_screen_aspect();
+        if (aspect > 1.77f && aspect < 1.78f) {
+            return 832;
+        }
+        return (static_cast< s32 >(608.0f * aspect * 0.75f + 1.0f) & ~1);
     }
 
     s32 getSafetyFrameWidth() {

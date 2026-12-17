@@ -33,6 +33,7 @@ namespace std {
         return first;
     }
 
+#ifndef __GLIBCXX__
     // ---- C++98 adaptor base classes ---------------------------------------
     template < class Arg, class Result >
     struct unary_function {
@@ -65,6 +66,13 @@ namespace std {
         return binder1st< Func >(f, typename Func::first_argument_type(v));
     }
 
+#endif  // __GLIBCXX__
+#ifdef __GLIBCXX__
+    // libstdc++ still has the C++98 adaptors (the same as MSL's, which are not defined again here), but its
+    // binder2nd takes one template argument and MSL's two: the game's spelling goes to MSL's under another name.
+#define binder2nd msl_binder2nd
+#define bind2nd msl_bind2nd
+#endif
     template < class Func, class Type = typename Func::second_argument_type >
     class binder2nd : public unary_function< typename Func::first_argument_type, typename Func::result_type > {
     public:
@@ -82,6 +90,7 @@ namespace std {
         return binder2nd< Func, typename Func::second_argument_type >(f, typename Func::second_argument_type(v));
     }
 
+#ifndef __GLIBCXX__
     // ---- member function adaptors ---------------------------------------------
     template < class Return, class Type >
     class mem_fun_t : public unary_function< Type*, Return > {
@@ -157,6 +166,7 @@ namespace std {
     template < class Result, class Type, class Arg >
     inline mem_fun1_ref_t< Result, Type, Arg > mem_fun_ref(Result (Type::*p)(Arg)) { return mem_fun1_ref_t< Result, Type, Arg >(p); }
 
+#endif  // __GLIBCXX__
     // MSL spelling of mem_fun.
     template < class Result, class Type >
     inline mem_fun_t< Result, Type > mem_func(Result (Type::*p)()) { return mem_fun_t< Result, Type >(p); }
@@ -167,6 +177,7 @@ namespace std {
     template < class Result, class Type, class Arg >
     inline const_mem_fun1_t< Result, Type, Arg > mem_func(Result (Type::*p)(Arg) const) { return const_mem_fun1_t< Result, Type, Arg >(p); }
 
+#ifndef __GLIBCXX__
     // ---- negators / function pointers ------------------------------------------
     template < class Predicate >
     class unary_negate : public unary_function< typename Predicate::argument_type, bool > {
@@ -213,4 +224,5 @@ namespace std {
         return pointer_to_binary_function< Arg1, Arg2, Result >(p);
     }
 
+#endif  // __GLIBCXX__
 }  // namespace std
