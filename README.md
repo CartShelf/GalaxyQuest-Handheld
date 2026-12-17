@@ -5,6 +5,8 @@ Super Mario Galaxy as a native program for small Linux handhelds, built from
 [Petari](https://github.com/SMGCommunity/Petari) decompilation. Tested only on
 the Anbernic RG SP (Allwinner H700) with Knulli.
 
+**[Install on your handheld](#install-on-your-handheld)** | [Credits](CREDITS.md)
+
 **You need your own copy of the game.** This repository contains no game data.
 It is an unofficial fan project, not affiliated with or endorsed by Nintendo.
 
@@ -15,6 +17,93 @@ the VR version, use [GalaxyQuest](https://github.com/bigmak94/GalaxyQuest).
 Like GalaxyQuest itself, the port code here was written by AI. The handheld
 part is by Claude, Anthropic's AI. Petari is the work of its own team. See
 [CREDITS.md](CREDITS.md) for everyone this builds on.
+
+## Install on your handheld
+
+**[Download smgalaxy.zip](https://github.com/CartShelf/GalaxyQuest-Handheld/releases/latest/download/smgalaxy.zip)**
+
+You need:
+
+- a handheld with [PortMaster](https://portmaster.games/). Tested only on the
+  Anbernic RG SP with Knulli; other devices may not work
+- about 1.5 GB free on its SD card
+- a Windows PC with about 16 GB free, and a dump of your own Super Mario Galaxy disc (`.iso`, `.rvz`
+  or `.wbfs`). GalaxyQuest has tested the European and American discs
+
+### 1. Convert your game on the PC
+
+1. Download `GalaxyQuest-Installer-windows-x86_64.exe` from
+   [GalaxyQuest's latest release](https://github.com/bigmak94/GalaxyQuest/releases/latest) (tested with 0.1.12). No VR headset is
+   needed.
+2. Click into the address bar of the folder you saved it in, type `cmd` and
+   press Enter.
+3. Run this with your own paths. The output folder must not exist yet:
+
+```bash
+GalaxyQuest-Installer-windows-x86_64.exe --convert-only "C:\path\to\your\game.iso" "C:\path\to\converted" --without-movies
+```
+
+When it has finished, `converted` holds a `files` and a `sys` folder. The
+movies are left out because they were not tested on a handheld; the game skips
+them. On macOS or Linux, extract the disc with Dolphin and use
+`GalaxyQuest-converter.zip` from the same release; its README explains how.
+
+### 2. Copy everything to the SD card
+
+1. Unzip `smgalaxy.zip` into the `ports` folder (on Knulli `roms/ports`, or
+   `/userdata/roms/ports` over the network).
+2. Copy the converted `files` and `sys` folders into `ports/smgalaxy/data`.
+
+It should look like this:
+
+```
+ports/
+  Super Mario Galaxy (GalaxyQuest).sh
+  smgalaxy/
+    galaxy.aarch64
+    data/
+      files/
+      sys/
+```
+
+### 3. Start it
+
+Update the game list or restart the device, then start **Super Mario Galaxy
+(GalaxyQuest)** under Ports.
+
+**The first start takes patience.** It builds about 900 shaders, which took
+about 12 minutes on an Anbernic RG SP. You can play meanwhile, but the
+save-file screen is slow and some objects appear late. Later starts skip this.
+
+### Controls
+
+Button names are the labels on an Anbernic RG SP.
+
+| Button | Action |
+|--|--|
+| D-Pad | Move Mario, or the pointer on the save files, galaxy map and level list |
+| A | Jump, confirm |
+| B | Shoot star bits |
+| X | Spin |
+| Y | C button |
+| L1 | Crouch |
+| R1 | 1 button |
+| R2 (hold) + D-Pad | Move the pointer |
+| L2 (hold) + D-Pad | Turn the camera |
+| Start | Plus button |
+| Select | Minus button |
+| **Menu + Start** | **Quit** |
+
+### If something goes wrong
+
+- **"Game files missing"**: `files` and `sys` are not directly inside
+  `smgalaxy/data`.
+- **"Not converted yet"**: the files came straight from the disc. Do step 1.
+- **Slower when warm**: the game draws fewer pictures while the device is hot.
+- Anything else: open an [issue](https://github.com/CartShelf/GalaxyQuest-Handheld/issues) with your device, its system and
+  the files `log.txt` and `galaxy.log` from `ports/smgalaxy`.
+
+Your saves are in `ports/smgalaxy/save`. Keep that folder when you update.
 
 ## What this version adds
 
@@ -29,16 +118,9 @@ The handheld code is in `platform/sp/`. The rest of the changes are in the
 second commit; the first one is GalaxyQuest 0.1.12 as it was, without its
 pictures and GitHub workflows.
 
-## Game data
+## Build from source
 
-Dump your own disc and convert it on a PC with GalaxyQuest's converter
-(tested with 0.1.12):
-
-```bash
-GalaxyQuest-Installer --convert-only "/path/to/your/dump" "/path/to/new/folder"
-```
-
-## Build
+Only needed if you want to change the program.
 
 Needs clang and lld, CMake, Ninja, and an arm64 Linux sysroot with glibc 2.31
 or older, SDL2, EGL, GLES and GCC 14's libstdc++. `SP_TOOLCHAIN` is a folder
