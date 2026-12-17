@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// GalaxyQuest Handheld: see LICENSE and THIRD_PARTY_NOTICES.md.
 // SP audio output: the game's AI/DSP blocks (32 kHz stereo, right sample first) go to an SDL2 audio queue.
 // Same contract as platform/src/audio/aaudio_out.cpp (the Quest's), which ai_dsp.cpp paces against through
 // port_audio_queued_ns.  The Wii remote speaker is mixed in and a fast-forwarded cutscene is muted, as there.

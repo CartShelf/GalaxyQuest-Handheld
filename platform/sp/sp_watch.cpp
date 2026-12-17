@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// GalaxyQuest Handheld: see LICENSE and THIRD_PARTY_NOTICES.md.
 // GALAXY_WATCH=1 (test): who writes over a model's display list records?
 // A hardware watchpoint (perf_event_open) on the first pointer of up to four records reports the writing
 // code when the value left behind is no address in the game's memory.  port_watch_check() looks at the same

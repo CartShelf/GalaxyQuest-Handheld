@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// From GalaxyQuest (The Unlicense), with GalaxyQuest Handheld's changes.
+// preparePatterns() is derived from Dolphin Emulator's
+// Source/Core/Core/HW/DSPHLE/UCodes/Zelda.cpp, Copyright 2008 Dolphin Emulator
+// Project, GPL-2.0-or-later. This file is therefore under GPL-2.0-or-later and
+// is used in this program under GPL-3.0-or-later: see THIRD_PARTY_NOTICES.md.
 // High-level emulation of the DSP mixer JAudio2 drives on the Wii (the
 // "Zelda" microcode family, in the variant Super Mario Galaxy uses: six
 // mixing destinations per voice, positional "Dolby" mixing, voice samples
@@ -533,6 +539,7 @@ void fxAfterFrame() {
     }
 }
 
+// Derived from Dolphin (ZeldaAudioRenderer, Zelda.cpp, GPL-2.0-or-later).
 void preparePatterns() {
     s16* p2 = M.patterns + 2 * 0x40;
     s32 yn2 = p2[0x3E], yn1 = p2[0x3F], v;

@@ -1,13 +1,74 @@
 # Third-party notices
 
-This repository and the app built from it contain or are derived from the
-following works, used under their licenses.
+GalaxyQuest Handheld as a whole, and the `galaxy.aarch64` program built from
+it, is licensed under the GNU General Public License, version 3 or (at your
+option) any later version: see [LICENSE](LICENSE). It has to be, because two
+files it builds on contain code derived from the Dolphin Emulator (GPL-2.0 or
+later, see below). The parts below keep their own licenses and notices, which
+all allow them to be shared inside a GPL-3.0 program.
+
+| Part | Where | License |
+|--|--|--|
+| GalaxyQuest Handheld's own changes (`platform/sp/` and the changes in the second commit) | whole repository | GPL-3.0-or-later |
+| GalaxyQuest 0.1.12 by bigmak94 | `platform/`, `tools/`, `cmake/`, `docs/`, build files | The Unlicense |
+| Dolphin Emulator code in two GalaxyQuest files | `platform/src/gx/gl_shadergen.cpp`, `platform/src/audio/dsp_mixer.cpp` | GPL-2.0-or-later |
+| Petari by the SMGCommunity | `decomp/` | CC0 1.0 |
+| bluedroid code in Petari's Bluetooth library (not in the handheld program) | `decomp/src/RVL_SDK/bte/` | Apache-2.0 |
+| AMD FidelityFX CAS, Inter, OpenXR loader, NDK app glue (VR version only) | `platform/src/xr/`, `platform/android/` | MIT, OFL-1.1, Apache-2.0 |
+| libstdc++ and libgcc from GCC 14, linked into the handheld program | not in the repository | GPL-3.0-or-later with the GCC Runtime Library Exception 3.1 |
+| SDL2, EGL, OpenGL ES, the C library | from the device, not included | their own licenses |
+
+## GalaxyQuest
+
+Most of `platform/`, `tools/`, `cmake/` and `docs/` and the build files come
+from GalaxyQuest 0.1.12 by bigmak94 (https://github.com/bigmak94/GalaxyQuest),
+released under The Unlicense: see
+[LICENSES/Unlicense-GalaxyQuest.txt](LICENSES/Unlicense-GalaxyQuest.txt). The
+first commit of this repository is that release as it was. GalaxyQuest
+Handheld's changes to those files are under GPL-3.0-or-later.
+
+## Dolphin Emulator
+
+Copyright 2008 Dolphin Emulator Project, https://github.com/dolphin-emu/dolphin,
+licensed under the GNU General Public License, version 2 or (at your option)
+any later version. Used here under version 3, the text in [LICENSE](LICENSE).
+
+These parts of GalaxyQuest's code are derived from Dolphin, and are marked in
+the files:
+
+- `platform/src/gx/gl_shadergen.cpp`: the TEV compare-mode expressions of the
+  colour and alpha combiners (`comp16`, `comp24` and the two `cmp` tables),
+  from `Source/Core/VideoCommon/PixelShaderGen.cpp`.
+- `platform/src/audio/dsp_mixer.cpp`: `preparePatterns()`, from
+  `Source/Core/Core/HW/DSPHLE/UCodes/Zelda.cpp` (`ZeldaAudioRenderer`).
+
+Other parts of GalaxyQuest's graphics and sound code follow the Wii hardware
+behaviour that Dolphin documents. GalaxyQuest's PC converter uses DolphinTool,
+a separate program that GalaxyQuest's own installer bundles; this repository
+does not include it.
+
+## Producdevity's galaxy-linux-arm-port and Starlet
+
+Not included. GalaxyQuest Handheld took ideas from Producdevity's
+galaxy-linux-arm-port and Starlet (both GPL-3.0,
+https://github.com/Producdevity/galaxy-linux-arm-port,
+https://github.com/Producdevity/starlet) and wrote them anew: see
+[CREDITS.md](CREDITS.md). No code was copied. A comparison of this repository
+with both (2026-12-17, lines and 20-token runs) found only shared API calls,
+SDK function names and standard tables.
+
+## GCC runtime
+
+`galaxy.aarch64` contains parts of libstdc++ and libgcc from GCC 14, linked in
+statically. Copyright (C) Free Software Foundation, Inc. Licensed under the GNU
+General Public License, version 3 or later, with the GCC Runtime Library
+Exception, version 3.1 (https://www.gnu.org/licenses/gcc-exception-3.1.html).
 
 ## Petari
 
 `decomp/` holds the sources of Petari, the Super Mario Galaxy decompilation
 by the SMGCommunity (https://github.com/SMGCommunity/Petari), with this
-port's changes. Petari is dedicated to the public domain under CC0 1.0
+port's changes (GPL-3.0-or-later). Petari is dedicated to the public domain under CC0 1.0
 Universal: see [decomp/LICENSE-Petari.txt](decomp/LICENSE-Petari.txt).
 
 ## AMD FidelityFX CAS
@@ -137,6 +198,15 @@ DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 ```
+
+## bluedroid (in Petari's Bluetooth library)
+
+`decomp/src/RVL_SDK/bte/` is a decompilation of the Wii's Bluetooth library
+that contains code from Android's bluedroid, Copyright (C) 1999-2013 Broadcom
+Corporation, licensed under the Apache License 2.0
+(below); its files keep their notices, and
+[its NOTICE](decomp/src/RVL_SDK/bte/NOTICE) explains the origin. The handheld
+program does not build or contain it.
 
 ## Khronos OpenXR loader for Android
 
