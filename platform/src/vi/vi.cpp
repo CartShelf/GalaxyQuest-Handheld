@@ -48,6 +48,7 @@ extern "C" void port_gx_present_xfb(void* xfb, int black);
 // processor, stand still this long at every retrace (port_vi_set_rest).
 static std::atomic<int> sRestMs{0};
 extern "C" void port_vi_set_rest(int ms) { sRestMs.store(ms); }
+extern "C" int port_vi_rest(void) { return sRestMs.load(); }
 
 static void viIrq() {
     if (int ms = sRestMs.load()) port_host_sleep_ns(ms * 1000000ll);

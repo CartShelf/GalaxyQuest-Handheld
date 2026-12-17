@@ -3,6 +3,7 @@
 // GALAXY_MEMLOG=<seconds>: what the game's memory goes to, in the log every
 // so many seconds.  The long test of 2026-12-17 ran out of memory after eight
 // levels.
+#include <dirent.h>
 #include <malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,8 +13,12 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <map>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "port/heap_routing.h"
 #include "port/port.h"
@@ -99,8 +104,76 @@ static void startTrim() {
     }).detach();
 }
 
+// GALAXY_HEATLOG=1: twice a second, each heat sensor, the clocks and how busy
+// each thread was: what a load heats the SP with.
+extern "C" int port_vi_rest(void);  // vi.cpp
+
+static long readNumber(const std::string& path) {
+    long v = -1;
+    if (FILE* f = fopen(path.c_str(), "r")) {
+        if (fscanf(f, "%ld", &v) != 1) v = -1;
+        fclose(f);
+    }
+    return v;
+}
+
+static void startHeatLog() {
+    if (!getenv("GALAXY_HEATLOG") || atoi(getenv("GALAXY_HEATLOG")) < 1) return;
+    std::thread([] {
+        PortHostAllocScope host;
+        pthread_setname_np(pthread_self(), "heat-log");
+        std::map<int, long long> before;
+        for (;;) {
+            std::string out;
+            char text[96];
+            for (int z = 0; z < 8; z++) {
+                const long mc = readNumber("/sys/class/thermal/thermal_zone" + std::to_string(z) + "/temp");
+                if (mc < 0) continue;
+                snprintf(text, sizeof(text), "%s%.1f", out.empty() ? "" : "/", mc / 1000.0);
+                out += text;
+            }
+            snprintf(text, sizeof(text), " C, cpu %ld gpu %ld MHz, rest %d, idle %lld ms;", readNumber("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq") / 1000,
+                     readNumber("/sys/class/devfreq/gpu/cur_freq") / 1000000, port_vi_rest(), (long long)(port_scene_idle_ns() / 1000000));
+            out += text;
+            std::map<int, long long> now;
+            std::vector<std::pair<long long, std::string>> busy;
+            if (DIR* d = opendir("/proc/self/task")) {
+                while (dirent* e = readdir(d)) {
+                    const int tid = atoi(e->d_name);
+                    if (tid <= 0) continue;
+                    char line[256] = "", name[32] = "";
+                    unsigned long long ran = 0;
+                    const std::string dir = std::string("/proc/self/task/") + e->d_name;
+                    // schedstat counts in ns; stat's ticks are 10 ms
+                    if (FILE* f = fopen((dir + "/schedstat").c_str(), "r")) {
+                        if (fgets(line, sizeof(line), f)) sscanf(line, "%llu", &ran);
+                        fclose(f);
+                    }
+                    if (FILE* f = fopen((dir + "/comm").c_str(), "r")) {
+                        if (fgets(name, sizeof(name), f)) name[strcspn(name, "\n")] = 0;
+                        fclose(f);
+                    }
+                    now[tid] = (long long)ran;
+                    auto was = before.find(tid);
+                    if (was != before.end()) busy.push_back({(long long)ran - was->second, name});
+                }
+                closedir(d);
+            }
+            before.swap(now);
+            std::sort(busy.rbegin(), busy.rend());
+            for (size_t i = 0; i < busy.size() && i < 8 && busy[i].first >= 5000000; i++) {
+                snprintf(text, sizeof(text), " %s %lld%%", busy[i].second.c_str(), busy[i].first / 5000000);
+                out += text;
+            }
+            port_log("heatlog: %s", out.c_str());
+            port_host_sleep_ns(500000000ll);
+        }
+    }).detach();
+}
+
 void startMemLog() {
     startTrim();
+    startHeatLog();
     const int every = getenv("GALAXY_MEMLOG") ? atoi(getenv("GALAXY_MEMLOG")) : 0;
     if (every < 1) return;
     std::thread([every] {

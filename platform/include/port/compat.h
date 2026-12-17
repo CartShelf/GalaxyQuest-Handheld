@@ -230,6 +230,28 @@ void port_skip_context(int kind);
 // The star pointer's mode (StarPointerModeEnum), reported by the game each update.
 void port_pointer_mode(int mode);
 int port_pointer_mode_get(void);
+// The buttons on screen that the pointer could press, reported by the game
+// each update: middle in the pointer's own -1..1 (down is positive), and
+// whether the pointer is on it.  For a d-pad that goes from one to the next.
+typedef struct PortMenuTarget {
+    float x, y;
+    int on;
+} PortMenuTarget;
+void port_menu_target(const void* who, const void* pane, float x, float y, int on);
+void port_menu_free(void);  // a map is up: the pointer moves freely there
+int port_menu_is_free(void);
+void port_menu_question(void);  // a question with Yes and No is up
+int port_menu_is_question(void);
+int port_menu_targets(PortMenuTarget* out, int max);  // those of the last tenth of a second
+// The star bits the pointer could pick up, reported by the game each update
+// while port_star_bits_wanted() is set: place as above; gone: picked up.
+void port_star_bits_want(int on);
+int port_star_bits_wanted(void);
+void port_star_bit(const void* who, float x, float y, int gone);
+// Where a pointer at x, y should go for the next one (0: none on screen).
+// A bit that isn't picked up within a fifth of a second (behind something)
+// is left alone for a second.
+int port_star_bit_next(float* x, float* y);
 int port_skip_take(int kind);
 int port_skip_fast_forwarding(void);
 int port_skip_interrupt(void);

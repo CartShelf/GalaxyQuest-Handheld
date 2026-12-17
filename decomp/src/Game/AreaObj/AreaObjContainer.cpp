@@ -13,8 +13,13 @@
 namespace {
     struct IsManagerName : std::binary_function< AreaObjMgr*, const char*, bool > {
         bool operator()(const AreaObjMgr* pManager, const char* pName) const {
-            const char* pMatch = strstr(pName, pManager->mName);
-            return pMatch != nullptr && pMatch == pName;
+            // PORT: was strstr(pName, mName) == pName, which searches the whole
+            // name; only a match at its start counts.
+            const char* pPrefix = pManager->mName;
+            while (*pPrefix != '\0') {
+                if (*pPrefix++ != *pName++) return false;
+            }
+            return true;
         }
     };
 

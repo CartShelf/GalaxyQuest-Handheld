@@ -14,6 +14,29 @@
 #include "Game/Util/PlayerUtil.hpp"
 #include "Game/Util/SoundUtil.hpp"
 
+#ifdef TARGET_PC
+#include <stdlib.h>
+#include <string.h>
+
+// Text boxes by tapping: A or B fills the page at once, the next tap turns it
+// or closes the box.  (The game itself writes letter by letter, faster while A
+// is held, and takes only A.)  GALAXY_FASTTEXT=0: as on the Wii.
+namespace {
+    bool sTapBefore = false;  // a button went down in the last step
+    bool sFill = false;       // the page is to be filled
+
+    bool isFastText() {
+        static const bool on = !(getenv("GALAXY_FASTTEXT") && strcmp(getenv("GALAXY_FASTTEXT"), "0") == 0);
+        return on;
+    }
+
+    // (Z: the B button crouches wherever a box opens without a scene.)
+    bool isTap() {
+        return MR::testCorePadTriggerA(0) || MR::testCorePadTriggerB(0) || MR::testSubPadTriggerZ(0);
+    }
+}  // namespace
+#endif
+
 TalkState::TalkState() : _04(), mBalloon() {
 }
 
@@ -99,6 +122,10 @@ void TalkStateEvent::open() {
     _1C = 1;
     mPageCount = 0;
     _10 = 0;
+#ifdef TARGET_PC
+    sTapBefore = false;
+    sFill = false;
+#endif
 
     if (!MR::isTimeKeepDemoActive() || !info->isCameraNormal()) {
         _04->startCamera(-1);
@@ -122,9 +149,30 @@ bool TalkStateEvent::talk(const TalkMessageCtrl* pArg1) {
         _10 = 0;
     }
 
+#ifdef TARGET_PC
+    // A page turns the step after the tap, as with the game's own A, so that
+    // the same press isn't also a jump once Mario is free.
+    const bool tapped = sTapBefore;
+    sTapBefore = isFastText() && isTap();
+
+    if (!mBalloon->isTextAppearedAll()) {
+        if (sTapBefore) {
+            sFill = true;
+            sTapBefore = false;
+        }
+
+        // Kept up while pauses inside the text come to light.
+        for (int i = 0; sFill && i < 120 && !mBalloon->isTextAppearedAll(); i++) {
+            mBalloon->skipMessage();
+        }
+
+        return false;
+    }
+#else
     if (!mBalloon->isTextAppearedAll()) {
         return false;
     }
+#endif
 
     bool unknownBool = false;
 
@@ -138,6 +186,18 @@ bool TalkStateEvent::talk(const TalkMessageCtrl* pArg1) {
     if (TalkFunction::isSelectTalk(_04) && !mBalloon->hasNextPage()) {
         return true;
     }
+
+#ifdef TARGET_PC
+    if (tapped) {
+        _1C = true;
+        unknownBool = true;
+    }
+
+    if (unknownBool) {
+        sFill = false;
+        sTapBefore = false;
+    }
+#endif
 
     if (unknownBool) {
         mPageCount++;

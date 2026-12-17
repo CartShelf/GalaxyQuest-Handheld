@@ -240,7 +240,17 @@ namespace MR {
     }
 
     bool isEqualStringCase(const char* pStr1, const char* pStr2) {
-        return strcasecmp(pStr1, pStr2) == 0;
+        // PORT: most pairs differ early, and a library call for each was 2% of
+        // the game thread.  Same answer ("C" locale: ASCII letters only).
+        for (;; pStr1++, pStr2++) {
+            unsigned char a = *pStr1, b = *pStr2;
+            if (a != b) {
+                if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+                if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+                if (a != b) return false;
+            }
+            if (a == 0) return true;
+        }
     }
 
     bool isEqualSubString(const char* pStr, const char* pSubStr) {

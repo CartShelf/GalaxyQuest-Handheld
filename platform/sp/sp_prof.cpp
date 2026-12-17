@@ -13,6 +13,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
@@ -44,6 +45,7 @@ struct Slot {
     timer_t timer;
     std::atomic<uint32_t> count{0};
     uint64_t pcs[kSamples];
+    uint64_t lrs[kSamples];  // the link register: who called, for samples in a leaf or a library
 };
 Slot* sSlots[kMaxThreads];
 std::atomic<int> sUsed{0};
@@ -55,6 +57,7 @@ void onSample(int, siginfo_t* si, void* ctx) {
     uint32_t i = s->count.fetch_add(1, std::memory_order_relaxed);
     if (i < kSamples) {
         s->pcs[i] = (uint64_t)((ucontext_t*)ctx)->uc_mcontext.pc;
+        s->lrs[i] = (uint64_t)((ucontext_t*)ctx)->uc_mcontext.regs[30];
     }
 }
 
@@ -69,6 +72,29 @@ void reporter() {
             uint32_t total = s->count.exchange(0);
             if (total > kSamples) total = kSamples;
             if (!total) continue;
+            // PETARI_PROF_RAW=<file>: every sample too, as "thread pc lr"
+            // lines, and where the libraries are, in <file>.maps.
+            static const char* rawPath = getenv("PETARI_PROF_RAW");
+            if (rawPath && *rawPath) {
+                static FILE* out = [] {
+                    char path[512];
+                    snprintf(path, sizeof(path), "%s.maps", rawPath);
+                    FILE* m = fopen(path, "w");
+                    FILE* f = fopen("/proc/self/maps", "r");
+                    if (m && f) {
+                        char l[512];
+                        while (fgets(l, sizeof(l), f))
+                            if (strstr(l, "r-xp")) fputs(l, m);
+                    }
+                    if (f) fclose(f);
+                    if (m) fclose(m);
+                    return fopen(rawPath, "w");
+                }();
+                if (out) {
+                    for (uint32_t i = 0; i < total; i++) fprintf(out, "%s %llx %llx\n", s->name, (unsigned long long)s->pcs[i], (unsigned long long)s->lrs[i]);
+                    fflush(out);
+                }
+            }
             std::vector<uint64_t> v(s->pcs, s->pcs + total);
             std::sort(v.begin(), v.end());
             std::vector<std::pair<uint32_t, uint64_t>> hist;

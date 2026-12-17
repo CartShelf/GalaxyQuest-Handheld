@@ -50,6 +50,8 @@
 
 namespace gpu {
 extern std::atomic<float> gDeviceTemp;  // gl_renderer.cpp
+extern std::atomic<bool> gSceneHot;     // gl_renderer.cpp
+extern std::atomic<int64_t> gNeededBuildNs;  // gl_renderer.cpp
 }
 extern "C" void port_prof_thread(const char*) __attribute__((weak));
 extern "C" void port_profile_start(void);  // prof_write.c: recording for a profile-guided build
@@ -323,8 +325,49 @@ extern "C" void port_input_shake(int steps);       // wpad.cpp
 extern "C" uint64_t port_picture_step(uint64_t);   // gx_recorder.cpp
 extern "C" int64_t port_scene_idle_ns(void);       // cutscene_skip.cpp
 extern "C" int port_in_file_select(void);          // wpad.cpp
+extern "C" int port_stage_again(void);             // wpad.cpp
 extern "C" int port_scene_kind(void);              // cutscene_skip.cpp
 extern "C" void port_vi_set_rest(int ms);          // vi.cpp
+
+// Charging warms the SP by itself.  True while a battery says so; asked
+// again every 5 s.  GALAXY_CHARGECOOL=0: never, 2: always (tests).
+bool chargingNow() {
+    static const int mode = getenv("GALAXY_CHARGECOOL") ? atoi(getenv("GALAXY_CHARGECOOL")) : 1;
+    if (mode != 1) return mode == 2;
+    static std::string path;
+    static bool looked = false, charging = false;
+    static int64_t askedNs = 0;
+    auto line = [](const std::string& file) {
+        char text[32] = "";
+        if (FILE* f = fopen(file.c_str(), "r")) {
+            if (!fgets(text, sizeof(text), f)) text[0] = 0;
+            fclose(f);
+        }
+        text[strcspn(text, "\n")] = 0;
+        return std::string(text);
+    };
+    if (!looked) {
+        looked = true;
+        if (DIR* d = opendir("/sys/class/power_supply")) {
+            while (dirent* e = readdir(d)) {
+                if (e->d_name[0] == '.') continue;
+                const std::string dir = std::string("/sys/class/power_supply/") + e->d_name;
+                if (line(dir + "/type") == "Battery") path = dir + "/status";
+            }
+            closedir(d);
+        }
+        if (path.empty()) port_log("power: no battery found, taken as not charging");
+    }
+    const int64_t now = port_host_time_ns();
+    if (!path.empty() && (!askedNs || now - askedNs > 5000000000ll)) {
+        const std::string status = line(path);
+        const bool is = status == "Charging";
+        if (!askedNs || is != charging) port_log("power: %s, %s", status.c_str(), is ? "kept cooler" : "normal limits");
+        charging = is;
+        askedNs = now;
+    }
+    return charging;
+}
 
 // GALAXY_CORES=1 (test): the two busiest threads get a core each.  All four
 // cores run at one clock, set by the busiest: the game and the renderer on
@@ -367,24 +410,159 @@ void spreadThreads() {
 bool btn(Input& in, SDL_GameControllerButton b) { return in.pad && SDL_GameControllerGetButton(in.pad, b); }
 bool trig(Input& in, SDL_GameControllerAxis a) { return in.pad && SDL_GameControllerGetAxis(in.pad, a) > 16000; }
 
+// Which button does what, as CartShelf's controls page may set it (the file is
+// looked at once a second, so a change works in the running game):
+//   cartshelf-controls.json beside the program, or GALAXY_CONTROLS=<path>
+//   {"version": 1, "pointer_speed": 100, "map": {"jump": "a", "star_bits": "l1", ...}}
+// Buttons a b x y l1 r1 l2 r2 start select, by their printed labels, or none.
+// What isn't named keeps its default; without the file all do.
+// collect_star_bits (no button by itself): held, the pointer goes to every star
+// bit on screen by itself.  It may share a button with an aiming hold: aiming
+// takes over for the rest of that hold.
+enum Action { kJump, kCrouch, kSpin, kCenterCamera, kStarBits, kAimFace, kAimDpad, kCameraDpad, kPause, kMinus, kCollect, kActions };
+const char* const kActionNames[kActions] = {"jump",     "crouch",    "spin",        "center_camera", "star_bits",
+                                            "aim_face", "aim_dpad",  "camera_dpad", "pause",         "minus",
+                                            "collect_star_bits"};
+const char* const kButtonNames[] = {"a", "b", "x", "y", "l1", "r1", "l2", "r2", "start", "select", "none"};
+enum { kPadButtons = 10, kNoButton = 10 };
+constexpr uint64_t packControls(const int (&b)[kActions]) {
+    uint64_t v = 0;
+    for (int i = 0; i < kActions; i++) v |= (uint64_t)b[i] << (i * 4);
+    return v;
+}
+// The pointer's speed in percent goes above the buttons, which take 44 bits.
+constexpr int kSpeedShift = 48;
+constexpr uint64_t kSpeedOne = 1ull << kSpeedShift;
+constexpr int kDefaultButtons[kActions] = {0, 1, 2, 3, 4, 5, 7, 6, 8, 9, kNoButton};
+constexpr uint64_t kDefaultControls = packControls(kDefaultButtons) + 100 * kSpeedOne;
+std::atomic<uint64_t> sControls{kDefaultControls};
+
+// False: not a whole file of ours (being written, say): nothing changes.
+bool readControls(const char* path, uint64_t* out) {
+    FILE* f = fopen(path, "r");
+    if (!f) return false;
+    static char text[4096];
+    const size_t n = fread(text, 1, sizeof(text) - 1, f);
+    fclose(f);
+    text[n] = 0;
+    const char* map = strstr(text, "\"map\"");
+    const char* from = map ? strchr(map, '{') : nullptr;
+    const char* to = from ? strchr(from, '}') : nullptr;
+    if (!to) return false;
+    int b[kActions];
+    memcpy(b, kDefaultButtons, sizeof(b));
+    for (int i = 0; i < kActions; i++) {
+        char key[32], value[16] = "";
+        snprintf(key, sizeof(key), "\"%s\"", kActionNames[i]);
+        const char* at = strstr(from, key);
+        if (!at || at > to || sscanf(at + strlen(key), " : \"%15[a-z0-9]\"", value) != 1) continue;
+        for (int v = 0; v <= kNoButton; v++) {
+            if (!strcmp(value, kButtonNames[v])) b[i] = v;
+        }
+    }
+    // The title wants the Wii's A and B, and the pause menu must open.
+    if (b[kJump] == kNoButton) b[kJump] = kDefaultButtons[kJump];
+    if (b[kPause] == kNoButton) b[kPause] = kDefaultButtons[kPause];
+    if (b[kCrouch] == kNoButton && b[kStarBits] == kNoButton) b[kCrouch] = kDefaultButtons[kCrouch];
+    int speed = 100;
+    if (const char* at = strstr(text, "\"pointer_speed\"")) sscanf(at + strlen("\"pointer_speed\""), " : %d", &speed);
+    speed = speed < 25 ? 25 : speed > 300 ? 300 : speed;
+    *out = packControls(b) + speed * kSpeedOne;
+    return true;
+}
+
+void watchControls(const std::string& path) {
+    std::thread([path] {
+        pthread_setname_np(pthread_self(), "controls");
+        timespec was{};
+        off_t wasSize = -1;
+        for (;; port_host_sleep_ns(1000000000)) {
+            struct stat st {};
+            const bool there = stat(path.c_str(), &st) == 0;
+            if (!there) st = {};
+            const off_t size = there ? st.st_size : -1;
+            if (size == wasSize && st.st_mtim.tv_sec == was.tv_sec && st.st_mtim.tv_nsec == was.tv_nsec) continue;
+            uint64_t map = kDefaultControls;
+            if (there && !readControls(path.c_str(), &map)) continue;  // looked at again in a second
+            wasSize = size;
+            was = st.st_mtim;
+            if (sControls.exchange(map) == map) continue;
+            std::string line;
+            for (int i = 0; i < kActions; i++) line += std::string(i ? ", " : "") + kActionNames[i] + " " + kButtonNames[(map >> (i * 4)) & 15];
+            port_log("controls: %s, pointer speed %d%%", line.c_str(), (int)(map >> kSpeedShift));
+        }
+    }).detach();
+}
+
+// A stick, up and right positive, 0 to 1.  The SP has none, but its pad lists
+// them all the same, with noise on them: one counts only after it has rested
+// in the middle for a second and then been pushed well out.  GALAXY_STICKS=0: never.
+struct Stick {
+    float x, y;
+};
+Stick stick(Input& in, int which) {
+    static const bool off = getenv("GALAXY_STICKS") && !strcmp(getenv("GALAXY_STICKS"), "0");
+    static int64_t restedFrom[2] = {0, 0};
+    static bool real[2] = {false, false};
+    if (off || !in.pad) return {0.0f, 0.0f};
+    const float x = SDL_GameControllerGetAxis(in.pad, which ? SDL_CONTROLLER_AXIS_RIGHTX : SDL_CONTROLLER_AXIS_LEFTX) / 32767.0f;
+    const float y = -SDL_GameControllerGetAxis(in.pad, which ? SDL_CONTROLLER_AXIS_RIGHTY : SDL_CONTROLLER_AXIS_LEFTY) / 32767.0f;
+    const float far = sqrtf(x * x + y * y);
+    if (!real[which]) {
+        const int64_t now = port_host_time_ns();
+        static bool ready[2] = {false, false};
+        if (far > 0.2f) restedFrom[which] = 0;
+        else if (!restedFrom[which]) restedFrom[which] = now;
+        else if (now - restedFrom[which] > 1000000000) ready[which] = true;
+        if (!ready[which] || far < 0.7f) return {0.0f, 0.0f};
+        real[which] = true;
+        port_log("input: the %s stick is in use", which ? "right" : "left");
+    }
+    const float dead = 0.2f;
+    if (far < dead) return {0.0f, 0.0f};
+    const float k = fminf(1.0f, (far - dead) / (0.95f - dead)) / far;
+    return {x * k, y * k};
+}
+
 // Layout by the SP's printed labels (Nintendo: A right, B bottom).  SDL names by position: SDL "B" is the right
 // face button (label A), SDL "A" the bottom one (label B), SDL "Y" the top one (label X), SDL "X" the left (label Y).
-//   label A = Wii A (jump)            label B = Wii B (shoot star bits)
+//   label A = Wii A (jump)            label B = Z (crouch, ground pound); in menus Wii B (back)
 //   label X = spin (a remote shake)   label Y = C
-//   L1 = Z (crouch)   R1 = 1          d-pad = Nunchuk stick (Mario)
-//   hold R2: the d-pad moves the pointer and Mario stands; the face buttons stay themselves (B shoots star bits)
+//   L1 = Wii B (shoot star bits)      d-pad = Nunchuk stick (Mario)
+//   hold R1: A/B/X/Y move the pointer (right/down/up/left) while the d-pad still moves Mario
+//   hold R2: the d-pad moves the pointer and Mario stands; the face buttons stay themselves (L1 shoots star bits)
 //   L2 + d-pad = remote d-pad (camera)
-//   on the save files, the galaxy map and the level list the d-pad moves the pointer, nothing held (GALAXY_DPADPOINT=0: off)
+//   on the save files, the galaxy map and the level list the d-pad moves the pointer, nothing held (GALAXY_DPADPOINT=0: off);
+//   in questions, the pause menu and the like it goes from button to button
 //   Start = +   Select = -   Menu + Start = quit
+// (All but the last and the d-pad can be moved, see above.)
 void pollInput(Input& in, float dt) {
     PortPadState s{};
     s.connected = 1;
     bool up = btn(in, SDL_CONTROLLER_BUTTON_DPAD_UP), down = btn(in, SDL_CONTROLLER_BUTTON_DPAD_DOWN);
     bool left = btn(in, SDL_CONTROLLER_BUTTON_DPAD_LEFT), right = btn(in, SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
-    bool l2 = trig(in, SDL_CONTROLLER_AXIS_TRIGGERLEFT), r2 = trig(in, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
-    bool fA = btn(in, SDL_CONTROLLER_BUTTON_B), fB = btn(in, SDL_CONTROLLER_BUTTON_A);  // printed labels
-    bool fX = btn(in, SDL_CONTROLLER_BUTTON_Y), fY = btn(in, SDL_CONTROLLER_BUTTON_X);
+    const bool fA = btn(in, SDL_CONTROLLER_BUTTON_B), fB = btn(in, SDL_CONTROLLER_BUTTON_A);  // printed labels
+    const bool fX = btn(in, SDL_CONTROLLER_BUTTON_Y), fY = btn(in, SDL_CONTROLLER_BUTTON_X);
+    const bool menu = btn(in, SDL_CONTROLLER_BUTTON_GUIDE), start = btn(in, SDL_CONTROLLER_BUTTON_START);
+    const bool pressed[kPadButtons + 1] = {fA, fB, fX, fY, btn(in, SDL_CONTROLLER_BUTTON_LEFTSHOULDER), btn(in, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER),
+                                           trig(in, SDL_CONTROLLER_AXIS_TRIGGERLEFT), trig(in, SDL_CONTROLLER_AXIS_TRIGGERRIGHT), start && !menu,
+                                           btn(in, SDL_CONTROLLER_BUTTON_BACK), false};
+    // A new mapping waits until every button is let go.
+    static uint64_t controls = sControls.load();
+    const uint64_t next = sControls.load();
+    const float ptrSpeed = (float)(next >> kSpeedShift) / 100.0f;  // (at once)
+    if (next != controls) {
+        bool any = false;
+        for (bool p : pressed) any |= p;
+        if (!any) controls = next;
+    }
+    auto button = [&](Action a) { return (int)((controls >> (a * 4)) & 15); };
+    const bool l2 = pressed[button(kCameraDpad)], r2 = pressed[button(kAimDpad)];
     float dx = (right ? 1.0f : 0.0f) - (left ? 1.0f : 0.0f), dy = (up ? 1.0f : 0.0f) - (down ? 1.0f : 0.0f);
+    const bool dpadUsed = dx != 0.0f || dy != 0.0f;
+    // Handhelds with sticks: the left one walks (and moves as the d-pad does
+    // where that points), the right one moves the pointer.
+    const Stick stickL = stick(in, 0), stickR = stick(in, 1);
     // Screens worked by pointing alone, as the game itself reports them
     // (StarPointerModeEnum): 6 the level list, 16 and 17 the galaxy map with
     // its confirm step; the save files report the mode of any menu, so those
@@ -393,16 +571,65 @@ void pollInput(Input& in, float dt) {
     // pointer.
     static const bool dpadPoint = !(getenv("GALAXY_DPADPOINT") && strcmp(getenv("GALAXY_DPADPOINT"), "0") == 0);
     int mode = port_pointer_mode_get();
-    bool pointScreen = dpadPoint && (mode == 6 || mode == 16 || mode == 17 || port_in_file_select());
-    if (pointScreen != in.padPoints && dx == 0.0f && dy == 0.0f) {
+    // 0 to 2, 7 to 9: windows with buttons to press (questions, saving, the
+    // pause menu, the storybook).  11: a cutscene with the hand, such as the
+    // map that shows a new galaxy.  The map always has the free pointer: A
+    // turns its page only away from every button and galaxy.
+    const bool window = (mode >= 0 && mode <= 2) || (mode >= 7 && mode <= 9);
+    bool pointScreen = dpadPoint && (mode == 6 || mode == 16 || mode == 17 || mode == 11 || window || port_menu_is_question() || port_menu_is_free() || port_in_file_select());
+    if (pointScreen != in.padPoints && !dpadUsed && stickL.x == 0.0f && stickL.y == 0.0f) {
         in.padPoints = pointScreen;
         port_log("input: the d-pad %s (pointer mode %d)", pointScreen ? "moves the pointer" : "is the stick", mode);
     }
-    const bool pointing = r2 || (in.padPoints && !l2);
+    if (in.padPoints && !dpadUsed) {
+        dx = stickL.x > 0.4f ? 1.0f : stickL.x < -0.4f ? -1.0f : 0.0f;
+        dy = stickL.y > 0.4f ? 1.0f : stickL.y < -0.4f ? -1.0f : 0.0f;
+    }
+    bool pointing = r2 || (in.padPoints && !l2);
+    // In those windows the d-pad goes from button to button; with nothing to
+    // go to it moves the pointer freely, and R2 always does.
+    static float stepWait = 0.0f;  // until a held d-pad goes on
+    static bool freely = false;    // this press found no button
+    if (dx == 0.0f && dy == 0.0f) stepWait = 0.0f, freely = false;
+    // (The save files themselves are no buttons; a picked one has several, and
+    // so has a question about it.)
+    PortMenuTarget to[32];
+    int n = 0;
+    bool steps = pointing && !r2 && !freely && (window || port_menu_is_question() || port_in_file_select()) && !port_menu_is_free() && (dx != 0.0f || dy != 0.0f);
+    if (steps) n = port_menu_targets(to, 32);
+    if (steps && port_in_file_select() && n < (port_menu_is_question() ? 1 : 3)) steps = false;
+    if (steps) {
+        stepWait -= dt;
+        if (stepWait <= 0.0f) {
+            bool onOne = false;
+            for (int i = 0; i < n; i++) onOne |= to[i].on != 0;
+            int best = -1, nearest = -1;
+            float bestFar = 0.0f, nearestFar = 0.0f;
+            const float len = (dx != 0.0f && dy != 0.0f) ? 0.7071f : 1.0f;
+            for (int i = 0; i < n; i++) {
+                if (to[i].on || fabsf(to[i].x) > 1.0f || fabsf(to[i].y) > 1.0f) continue;
+                const float x = (to[i].x - in.ptrX) * 1.5f, y = in.ptrY - to[i].y;  // (up is positive, as dy)
+                const float along = (x * dx + y * dy) * len, aside = fabsf(x * dy - y * dx) * len;
+                if (nearest < 0 || x * x + y * y < nearestFar) nearest = i, nearestFar = x * x + y * y;
+                if (along < 0.03f || aside > 2.0f * along) continue;
+                const float far = along + 2.0f * aside;
+                if (best < 0 || far < bestFar) best = i, bestFar = far;
+            }
+            if (best < 0 && !onOne) best = nearest;  // nothing that way: the nearest one
+            if (best >= 0) {
+                in.ptrX = to[best].x;
+                in.ptrY = to[best].y;
+            } else if (!onOne) {
+                freely = true;
+            }
+            stepWait = 0.3f;
+        }
+        if (!freely) pointing = false, dx = dy = 0.0f;
+    }
     // The d-pad starts slowly, for buttons and small galaxies, and is up to
-    // speed after most of a second.
+    // speed after half a second.
     in.padHeld = pointing && (dx != 0.0f || dy != 0.0f) ? in.padHeld + dt : 0.0f;
-    const float padSpeed = 0.5f + 0.9f * fminf(1.0f, in.padHeld / 0.8f);  // screen halves per second
+    const float padSpeed = ptrSpeed * (0.65f + 1.15f * fminf(1.0f, in.padHeld / 0.5f));  // screen halves per second
     if (pointing) {
         float k = (dx != 0.0f && dy != 0.0f) ? 0.7071f : 1.0f;
         in.ptrX = fminf(1.0f, fmaxf(-1.0f, in.ptrX + dx * k * padSpeed * dt));
@@ -417,22 +644,67 @@ void pollInput(Input& in, float dt) {
         s.stickX = dx * k;
         s.stickY = dy * k;
     }
-    if (fA) s.buttons |= W_A;
-    if (fB) s.buttons |= W_B;
-    if (fY) s.buttons |= W_C;
-    if (btn(in, SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) s.buttons |= W_Z;
-    if (btn(in, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)) s.buttons |= W_1;
-    bool menu = btn(in, SDL_CONTROLLER_BUTTON_GUIDE);
-    bool start = btn(in, SDL_CONTROLLER_BUTTON_START);
+    if (!in.padPoints && (stickL.x != 0.0f || stickL.y != 0.0f)) s.stickX = stickL.x, s.stickY = stickL.y;
+    if (stickR.x != 0.0f || stickR.y != 0.0f) {
+        const float k = 1.8f * ptrSpeed * sqrtf(stickR.x * stickR.x + stickR.y * stickR.y);  // (slow near the middle)
+        in.ptrX = fminf(1.0f, fmaxf(-1.0f, in.ptrX + stickR.x * k * dt));
+        in.ptrY = fminf(1.0f, fmaxf(-1.0f, in.ptrY - stickR.y * k * dt));
+    }
+    // Holding R1, the face buttons move the pointer.  B crouches in play
+    // (pointer modes over 18) and is the Wii's B, "back", in menus and
+    // in a cannon (18: climbs out).  A button
+    // keeps the role it had when it was pressed until it is let go: a jump held
+    // as R1 comes down stays a jump, and letting go of R1 first doesn't jump
+    // or shoot.
+    const bool r1 = pressed[button(kAimFace)];
+    static bool was[4] = {false}, aims[4] = {false}, crouchWas = false, crouches = false;
+    for (int i = 0; i < 4; i++) {
+        if (pressed[i] && !was[i]) aims[i] = r1 && i != button(kAimFace);
+        was[i] = pressed[i];
+    }
+    auto does = [&](Action a) {
+        const int b = button(a);
+        return pressed[b] && !(b < 4 && aims[b]);
+    };
+    const bool crouch = does(kCrouch);
+    if (crouch && !crouchWas) crouches = mode > 18 && !port_in_file_select();
+    crouchWas = crouch;
+    const float ax = (fA && aims[0] ? 1.0f : 0.0f) - (fY && aims[3] ? 1.0f : 0.0f);
+    const float ay = (fX && aims[2] ? 1.0f : 0.0f) - (fB && aims[1] ? 1.0f : 0.0f);
+    static float aimHeld = 0.0f;
+    aimHeld = r1 && (ax != 0.0f || ay != 0.0f) ? aimHeld + dt : 0.0f;
+    if (r1 && (ax != 0.0f || ay != 0.0f)) {
+        const float k = ((ax != 0.0f && ay != 0.0f) ? 0.7071f : 1.0f) * ptrSpeed * (0.65f + 1.15f * fminf(1.0f, aimHeld / 0.5f));
+        in.ptrX = fminf(1.0f, fmaxf(-1.0f, in.ptrX + ax * k * dt));
+        in.ptrY = fminf(1.0f, fmaxf(-1.0f, in.ptrY - ay * k * dt));
+    }
+    // Collecting star bits: the pointer visits them and comes back.
+    static bool collecting = false, aimed = false;
+    static float backX = 0.0f, backY = 0.0f;
+    const bool collect = pressed[button(kCollect)];
+    if (!collect) aimed = false;
+    if ((r2 && dpadUsed) || (r1 && (ax != 0.0f || ay != 0.0f)) || stickR.x != 0.0f || stickR.y != 0.0f) aimed = true;
+    const bool collects = collect && !aimed && mode > 18 && !port_in_file_select();
+    if (collects != collecting) {
+        if (collects) backX = in.ptrX, backY = in.ptrY;
+        else if (!aimed) in.ptrX = backX, in.ptrY = backY;
+        collecting = collects;
+        port_star_bits_want(collects);
+    }
+    if (collecting) port_star_bit_next(&in.ptrX, &in.ptrY);
+    if (does(kJump)) s.buttons |= W_A;
+    if (crouch) s.buttons |= crouches ? W_Z : W_B;
+    if (does(kStarBits)) s.buttons |= W_B;
+    if (does(kCenterCamera)) s.buttons |= W_C;
     if (menu && start) {
         port_log("Menu + Start pressed");
         in.quit = true;
     }
-    if (start && !menu) s.buttons |= W_PLUS;
-    if (btn(in, SDL_CONTROLLER_BUTTON_BACK)) s.buttons |= W_MINUS;
+    if (does(kPause)) s.buttons |= W_PLUS;
+    if (does(kMinus)) s.buttons |= W_MINUS;
     // Spin: a short shake of the remote (alternating pushes, as a flick of the wrist).
     static bool spinWas = false;
-    bool spin = fX;
+    const bool spin = does(kSpin);
     if (spin && !spinWas) port_input_shake(8);  // game steps
     spinWas = spin;
     s.pointerValid = 1;
@@ -484,6 +756,7 @@ int main(int argc, char** argv) {
     installCrashHandler();
     port_profile_start();
     if (!debugLines.empty()) port_log("%s", debugLines.c_str());
+    watchControls(envOr("GALAXY_CONTROLS", base + "/cartshelf-controls.json"));
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) != 0) {
         port_fatal("SDL_Init: %s", SDL_GetError());
@@ -520,11 +793,52 @@ int main(int argc, char** argv) {
     SDL_ShowCursor(SDL_DISABLE);
     port_log("Display: %dx%d, GL %s, %s", sw, sh, (const char*)glGetString(GL_VERSION), (const char*)glGetString(GL_RENDERER));
 
+    // The picture fills screens from 4:3 to 2.4:1 in their own shape.  Squarer
+    // ones show 4:3, wider ones 2.4:1, with black bars: the game's layouts
+    // need that room.  GALAXY_SCREEN=1280x720 (test): as on such a screen,
+    // the result fitted into this one.
+    int vw = sw, vh = sh;
+    if (sscanf(envOr("GALAXY_SCREEN", "").c_str(), "%dx%d", &vw, &vh) != 2 || vw < 160 || vh < 120 || vw > 4096 || vh > 4096) {
+        vw = sw;
+        vh = sh;
+    }
+    if (vw * 3 < vh * 4) vh = vw * 3 / 4;
+    if (vw * 5 > vh * 12) vw = vh * 12 / 5;
+    int pw = sw, ph = sh;
+    if ((int64_t)vw * sh > (int64_t)sw * vh) ph = (int)((int64_t)sw * vh / vw);
+    else pw = (int)((int64_t)sh * vw / vh);
+    const int px = (sw - pw) / 2, py = (sh - ph) / 2;
+    if (vw != sw || vh != sh) port_log("display: the picture is %dx%d at %d,%d, as for a %dx%d screen", pw, ph, px, py, vw, vh);
+    auto showPicture = [&](int w, int h) {
+        glDisable(GL_SCISSOR_TEST);
+        if (pw != sw || ph != sh) {
+            glClearColor(0, 0, 0, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+        }
+        glBlitFramebuffer(0, 0, w, h, px, py, px + pw, py + ph, GL_COLOR_BUFFER_BIT, w == pw ? GL_NEAREST : GL_LINEAR);
+    };
+
     // Render size: the screen's own (true 3:2 on the SP); GALAXY_SCALE < 1 renders smaller and stretches.
     // Default 0.9 (648x432) since galaxy34: +15% sustained fps (galaxy33s), no visible loss; GALAXY_SCALE=1 for native.
     float scale = (float)atof(envOr("GALAXY_SCALE", "0.9").c_str());
     if (scale <= 0.1f || scale > 2.0f) scale = 1.0f;
-    int rw = (int)(sw * scale) & ~1, rh = (int)(sh * scale) & ~1;
+    int rw = (int)(vw * scale) & ~1, rh = (int)(vh * scale) & ~1;
+    // A screen larger than the SP's says nothing about the GPU behind it.
+    // There the sizes go from the screen's own (1080p at most) down to the
+    // SP's smallest, starting at about the SP's normal one; what the device
+    // manages while playing decides from there.
+    const bool autoScale = envOr("GALAXY_AUTOSCALE", "1") != "0";
+    const double screenPixels = (double)vw * vh;
+    const bool bigScreen = autoScale && !getenv("GALAXY_SCALE") && screenPixels > 720.0 * 480.0 * 1.05;
+    std::vector<std::pair<int, int>> wantedSizes;
+    size_t sizeAt = 0;
+    if (bigScreen) {
+        double s = std::min(1.0, sqrt(1920.0 * 1080.0 / screenPixels));
+        for (; wantedSizes.size() < 10 && (wantedSizes.empty() || screenPixels * s * s > 140000.0); s *= 0.87) wantedSizes.push_back({(int)(vw * s) & ~1, (int)(vh * s) & ~1});
+        while (sizeAt + 1 < wantedSizes.size() && (double)wantedSizes[sizeAt].first * wantedSizes[sizeAt].second > 290000.0) sizeAt++;
+        rw = wantedSizes[sizeAt].first;
+        rh = wantedSizes[sizeAt].second;
+    }
 
     gpu::setShaderCachePath((saveRoot + "/shaders.bin").c_str());
     gpu::Renderer& r = gpu::renderer();
@@ -534,14 +848,18 @@ int main(int argc, char** argv) {
     // GALAXY_AUTOSCALE (on; 0 = off): where the GPU cannot keep up, the picture is drawn a
     // little smaller (and stretched to the screen), a step at a time down to
     // GALAXY_AUTOSCALE_MIN (0.65), and back up when there is room again.
-    const bool autoScale = envOr("GALAXY_AUTOSCALE", "1") != "0";
-    std::vector<gpu::EfbTarget> sizes{target};
-    if (autoScale) {
+    std::vector<gpu::EfbTarget> sizes;
+    if (bigScreen) {
+        for (size_t i = 0; i < wantedSizes.size(); i++) sizes.push_back(i == sizeAt ? target : r.createTarget(wantedSizes[i].first, wantedSizes[i].second));
+        port_log("autoscale: %zu sizes, %dx%d to %dx%d, starting at %dx%d", sizes.size(), sizes[0].width, sizes[0].height, sizes.back().width, sizes.back().height, rw, rh);
+    } else {
+        sizes.push_back(target);
+    }
+    if (autoScale && !bigScreen) {
         const float least = (float)atof(envOr("GALAXY_AUTOSCALE_MIN", "0.65").c_str());
-        for (float s = scale - 0.08f; s >= least - 0.01f && sizes.size() < 6; s -= 0.08f) sizes.push_back(r.createTarget((int)(sw * s) & ~1, (int)(sh * s) & ~1));
+        for (float s = scale - 0.08f; s >= least - 0.01f && sizes.size() < 6; s -= 0.08f) sizes.push_back(r.createTarget((int)(vw * s) & ~1, (int)(vh * s) & ~1));
         port_log("autoscale: %zu sizes, smallest %dx%d", sizes.size(), sizes.back().width, sizes.back().height);
     }
-    size_t sizeAt = 0;
     int64_t sizeWindowNs = 0, sizeSleep0 = 0, sizeSleep = 0, sizeCpu0 = 0, sizeRoseNs = 0;
     unsigned sizeFresh = 0;
     int sizeLow = 0, sizeHigh = 0;  // (windows of 2 s)
@@ -606,7 +924,7 @@ int main(int argc, char** argv) {
 
     // The game lays its view and HUD out for this screen (true 3:2 on the SP); GALAXY_ASPECT=16:9 for the
     // console's own wide layout.
-    float aspect = (float)sw / (float)sh;
+    float aspect = (float)vw / (float)vh;
     std::string wanted = envOr("GALAXY_ASPECT", "");
     if (wanted == "16:9") aspect = 16.0f / 9.0f;
     port_set_screen_aspect(aspect);
@@ -745,8 +1063,8 @@ int main(int argc, char** argv) {
         static const bool heatGuard = envOr("GALAXY_HEATGUARD", "1") != "0";
         static const double heatHi = atof(envOr("GALAXY_HEAT_HI", "66.5").c_str());
         static int heatLevel = 0;
-        static int64_t heatCheckNs = 0, heatStepNs = 0;
-        static double heatSmooth = 0, heatHist[8] = {0};
+        static int64_t heatCheckNs = 0, heatStepNs = 0, heatFreeNs = 0, heatHoldNs = 6000000000ll;
+        static double heatSmooth = 0, heatNow = 0, heatHist[8] = {0};
         static int heatHistAt = 0;
         // The game itself slows down only at the last two, when fewer pictures
         // did not stop the heat: slower play is the worst of it.
@@ -766,6 +1084,7 @@ int main(int argc, char** argv) {
             }
             if (tc > 0) {
                 gpu::gDeviceTemp = (float)tc;
+                heatNow = tc;
                 heatSmooth = heatSmooth == 0 ? tc : heatSmooth + (tc - heatSmooth) * 0.25;
                 double before = heatHist[(heatHistAt + 4) & 7];  // ~4 s ago
                 heatHist[heatHistAt & 7] = heatSmooth;
@@ -775,17 +1094,34 @@ int main(int argc, char** argv) {
                 int want = heatLevel;
                 if (heatLevel < 6 && ((tc >= heatHi + 1.0 && since > 2000000000ll) || (heatSmooth >= heatHi && !cooling && since > 6000000000ll))) {
                     want = heatLevel + 1;
-                } else if (heatLevel > 0 && heatSmooth <= heatHi - 1.0 && since > 6000000000ll) {
+                } else if (heatLevel == 0 && chargingNow() && heatSmooth >= heatHi - 1.5 && !cooling && since > 6000000000ll) {
+                    // Charging, the first step comes sooner: from 65 C a few
+                    // seconds of full pictures are enough to reach 68.
+                    want = 1;
+                } else if (heatLevel > 0 && heatSmooth <= heatHi - (chargingNow() ? (heatLevel == 1 ? 2.5 : 1.5) : 1.0) && since > (heatLevel == 1 ? heatHoldNs : 6000000000ll)) {
                     want = heatLevel - 1;
                 }
-                if (sizeCools && heatHistAt > 4) {
+                // In a level that is always too hot for full pictures the
+                // guard went off and on, each time up to 68 C (galaxy142,
+                // Beach Bowl on the charger).  When it has to come back within
+                // a minute, it stays three times as long, 3 minutes at most.
+                if (heatLevel == 1 && want == 0) heatFreeNs = heatCheckNs;
+                if (heatLevel == 0 && want == 1) heatHoldNs = heatFreeNs && heatCheckNs - heatFreeNs < 60000000000ll ? std::min<int64_t>(heatHoldNs * 3, 180000000000ll) : 6000000000ll;
+                // Charging, the picture gets smaller as soon as the SP is warm
+                // (GALAXY_CHARGE_HEAT, 59 C), so that it need not get slower.
+                static const double chargeWarm = atof(envOr("GALAXY_CHARGE_HEAT", "59").c_str());
+                const bool charging = chargingNow(), cools = autoScale && (sizeCools || charging);
+                const double warmAt = charging ? std::min(sizeCools ? sizeWarm : 99.0, chargeWarm) : sizeWarm;
+                if ((cools || sizeHeatMin > 0) && heatHistAt > 4) {
                     const int64_t held = heatCheckNs - sizeHeatNs;
-                    if (heatSmooth >= sizeWarm && !cooling && held > 12000000000ll && sizeHeatMin + 1 < sizes.size()) {
+                    if (cools && heatSmooth >= warmAt && !cooling && held > 12000000000ll && sizeHeatMin + 1 < sizes.size()) {
+                        // (From the size in use, where that is far below the largest.)
+                        if (bigScreen && sizeHeatMin < sizeAt && sizeAt + 1 < sizes.size()) sizeHeatMin = sizeAt;
                         sizeHeatMin++;
                         sizeHeatNs = heatCheckNs;
                         port_log("autoscale: %.1f C (smoothed %.1f), now at most %dx%d", tc, heatSmooth, sizes[sizeHeatMin].width, sizes[sizeHeatMin].height);
                         if (sizeAt < sizeHeatMin) setSize(sizeHeatMin);
-                    } else if (heatSmooth <= sizeWarm - 2.0 && held > 30000000000ll && sizeHeatMin > 0) {
+                    } else if ((!cools || heatSmooth <= warmAt - 2.0) && held > 30000000000ll && sizeHeatMin > 0) {
                         sizeHeatMin--;
                         sizeHeatNs = heatCheckNs;
                         port_log("autoscale: %.1f C (smoothed %.1f), up to %dx%d again", tc, heatSmooth, sizes[sizeHeatMin].width, sizes[sizeHeatMin].height);
@@ -811,7 +1147,13 @@ int main(int argc, char** argv) {
         int capFps = baseMaxFps;
         // GALAXY_COOLLOAD=1 (test): half the pictures while a level loads, the
         // hottest moment of all (galaxy102: 61 to 69 C in 3 s at stock clocks).
-        static const bool coolLoad = envOr("GALAXY_COOLLOAD", "0") == "1";
+        // Always while charging.
+        static const bool coolLoadSet = envOr("GALAXY_COOLLOAD", "0") == "1";
+        static bool coolLoadWas = false;
+        const bool coolLoad = coolLoadSet || chargingNow();
+        if (coolLoadWas && !coolLoad) port_vi_set_rest(0);
+        const bool coolLoadFresh = coolLoad && !coolLoadWas;
+        coolLoadWas = coolLoad;
         // Already from the file select on, whose last seconds load the next
         // scene (galaxy111: 60 to 68 C there), and while warm; never in play.
         if (coolLoad) {
@@ -820,11 +1162,96 @@ int main(int argc, char** argv) {
             // stops), and nobody steers yet.
             const int kind = port_scene_kind();
             const bool loading = port_scene_idle_ns() > 150000000ll;
-            const bool calm = port_in_file_select() || loading || kind == PORT_SKIP_OPENING || kind == PORT_SKIP_STARTER;
-            if (heatSmooth >= 57.0 && calm && (capFps <= 0 || capFps > 15)) capFps = 15;
+            const bool flight = kind == PORT_SKIP_OPENING || kind == PORT_SKIP_STARTER;
+            // Full halving only for the load itself.  The title and the save
+            // files are worked by hand and light, and were at 15 pictures the
+            // whole time on a charging SP, which idles at 57 C or more
+            // (galaxy145's first starts); the flights show.
+            int most = 0;
+            if (loading) most = heatSmooth >= 57.0 ? 15 : 0;
+            else if (port_in_file_select()) most = heatSmooth >= 65.0 ? 15 : heatSmooth >= 63.5 ? 20 : heatSmooth >= 62.0 ? 24 : 0;
+            else if (flight) most = heatSmooth >= 63.5 ? 15 : heatSmooth >= 57.0 ? 20 : 0;
+            if (most && (capFps <= 0 || capFps > most)) capFps = most;
             static int rest = 0;
-            const int want = loading && heatSmooth >= 57.0 ? (heatSmooth >= 62.0 ? 11 : 8) : 0;  // of 16.7 ms
+            if (coolLoadFresh) rest = 0;
+            // GALAXY_CHARGE_REST=1 (test): charging, by the hotter of now and
+            // the smoothed reading, and a few degrees sooner.  Not worth it:
+            // 0.5 to 1 C cooler for loads up to twice as long (galaxy135).
+            static const bool early = envOr("GALAXY_CHARGE_REST", "0") == "1";
+            const double t = early && chargingNow() ? std::max(heatNow, heatSmooth) + 4.0 : heatSmooth;
+            if (loading && t >= 64.0 && t > heatSmooth && capFps > 10) capFps = 10;
+            const int want = loading && t >= 57.0 ? (t >= 62.0 ? 11 : 8) : 0;  // of 16.7 ms
             if (want != rest) port_vi_set_rest(rest = want);
+        }
+        // The first pictures of a new scene keep all four threads busy at once:
+        // a warm SP gained 4 C in 2 s there (galaxy133) and 6 C in 5 s
+        // (galaxy134, the Observatory after the save files), too quick for the
+        // guard.  So on a warm SP a scene's first 4 seconds get fewer
+        // pictures; the game itself keeps its speed.  GALAXY_SCENEREST=0: off.
+        static const bool sceneRest = envOr("GALAXY_SCENEREST", "1") != "0";
+        static int64_t sceneLoadNs = 0;
+        static bool sceneRests = false;
+        const int64_t sceneNow = port_host_time_ns();
+        if (port_scene_idle_ns() > 400000000ll) sceneLoadNs = sceneNow;
+        const int64_t sceneAge = sceneNow - sceneLoadNs;
+        const bool sceneNew = sceneLoadNs && sceneAge < 4000000000ll;
+        if (!sceneNew) sceneRests = false;
+        // The moment the player takes over, after the flight over the galaxy
+        // and the landing, is the second such peak: full pictures again, the
+        // game's own work doubled and new shaders (galaxy137, HeavenlyBeach:
+        // 64.5 to 68.6 C in 1 s).  20 pictures for its first 5 seconds.
+        static int64_t sceneTourNs = 0;
+        const int sceneKind = port_scene_kind();
+        const bool sceneTour = sceneKind == PORT_SKIP_OPENING || sceneKind == PORT_SKIP_STARTER;
+        if (sceneTour) sceneTourNs = sceneNow;
+        const bool sceneTaken = sceneTourNs && !sceneTour && sceneNow - sceneTourNs < 5000000000ll;
+        // The same level again, after a lost life, has its shaders and is no
+        // such peak: at 61 C those lives cost 10 slow seconds each (galaxy153).
+        const bool again = port_stage_again();
+        const double warmFrom = again ? 63.0 : chargingNow() ? 57.0 : 61.0;
+        const bool sceneWarm = heatNow >= warmFrom;
+        // After that, up to 24 and then 30 as the temperature allows: going
+        // straight to 30 at 66 C ended in 68 (galaxy139).
+        static int easeFps = 0;  // 0: no easing
+        static int64_t easeStepNs = 0;
+        if (!sceneRest || sceneNew || sceneTour) easeFps = 0;
+        if (sceneRest && sceneTaken && sceneWarm && !easeFps) {
+            easeFps = 20;
+            easeStepNs = sceneNow;
+            port_log("heat: %.1f C as play begins, 20 pictures a second at first", heatNow);
+        }
+        if (easeFps && sceneNow - easeStepNs > 5000000000ll) {
+            // (Sooner or later in any case, short of the heat guard's range:
+            // the picture is smaller by then.)
+            const double hottest = std::max(heatNow, heatSmooth);
+            const bool step = hottest < 64.5 || (sceneNow - easeStepNs > (easeFps == 20 ? 20000000000ll : 40000000000ll) && hottest < (easeFps == 20 ? 66.0 : 65.5));
+            if (step) {
+                easeFps = easeFps == 20 ? 24 : 0;
+                easeStepNs = sceneNow;
+                port_log("heat: %.1f C, %d pictures a second now", heatNow, easeFps ? easeFps : baseMaxFps);
+            }
+        }
+        if (easeFps && (capFps <= 0 || capFps > easeFps)) capFps = easeFps;
+        // Shaders met for the first time keep a whole core busy (galaxy138,
+        // HeavenlyBeach: 68 C).  What they draw is missing until they are
+        // built, so they go first and the pictures make room.
+        if (sceneRest && heatNow >= 63.0 && sceneNow - gpu::gNeededBuildNs.load() < 1200000000ll) {
+            static int64_t saidNs = 0;
+            if (sceneNow - saidNs > 10000000000ll) {
+                saidNs = sceneNow;
+                port_log("heat: %.1f C while new shaders are built, fewer pictures meanwhile", heatNow);
+            }
+            const int most = heatNow >= 65.0 ? 15 : 20;
+            if (capFps <= 0 || capFps > most) capFps = most;
+        }
+        gpu::gSceneHot = sceneRest && (sceneNew || sceneTour || sceneTaken || port_scene_idle_ns() > 150000000ll) && sceneWarm;
+        if (sceneRest && sceneNew) {
+            if (!sceneRests && sceneWarm && port_scene_idle_ns() < 150000000ll) {
+                sceneRests = true;
+                port_log("heat: %.1f C at a new scene, fewer pictures for its first seconds", heatNow);
+            }
+            const int most = again ? 20 : sceneAge < 2000000000ll ? 12 : 15;
+            if (sceneRests && (capFps <= 0 || capFps > most)) capFps = most;
         }
         if (heatLevel > 0 && (capFps <= 0 || kPicCap[heatLevel] < capFps)) capFps = kPicCap[heatLevel];
         // The cap runs on a schedule (next draw due one period after the
@@ -846,8 +1273,7 @@ int main(int argc, char** argv) {
         if (r.hasFrame() && !fresh) {
             glBindFramebuffer(GL_READ_FRAMEBUFFER, target.fbo);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-            glDisable(GL_SCISSOR_TEST);
-            glBlitFramebuffer(0, 0, rw, rh, 0, 0, sw, sh, GL_COLOR_BUFFER_BIT, rw == sw ? GL_NEAREST : GL_LINEAR);
+            showPicture(rw, rh);
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
         } else if (fresh) {
             drawnFrame = r.frameNumber();
@@ -872,8 +1298,7 @@ int main(int argc, char** argv) {
             port_perf_render(renderNs, updateNs);  // renderer fps, cpu (draw calls) and upload (update) of PETARI_PERFLOG
             glBindFramebuffer(GL_READ_FRAMEBUFFER, target.fbo);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-            glDisable(GL_SCISSOR_TEST);
-            glBlitFramebuffer(0, 0, rw, rh, 0, 0, sw, sh, GL_COLOR_BUFFER_BIT, rw == sw ? GL_NEAREST : GL_LINEAR);
+            showPicture(rw, rh);
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
         } else {
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -920,6 +1345,10 @@ int main(int argc, char** argv) {
             }
             const double span = (double)(swapEnd - sizeWindowNs);
             const bool justRose = sizeRoseNs && swapEnd - sizeRoseNs < 10000000000ll;
+            // On a large screen only play (the pointer in the world) says what
+            // the device manages: the title and the save files are so light
+            // that levels began far too large (galaxy137).
+            const bool mayGrow = !bigScreen || port_pointer_mode_get() == 25;
             if (sizeByGpu && span >= 1e9) {
                 const double pics = sizeFresh * 1e9 / span;
                 double ms = gpuWatch.take();
@@ -928,7 +1357,7 @@ int main(int argc, char** argv) {
                 // never came back up after loading.  Count the time it would
                 // take at the top clock, with a quarter to spare.  Real
                 // trouble at a low clock still shows: then it takes longer.
-                static const bool byClock = envOr("GALAXY_SIZECLOCK", "0") == "1";
+                static const bool byClock = envOr("GALAXY_SIZECLOCK", bigScreen ? "1" : "0") == "1";
                 const double watched = ms;
                 if (byClock) ms = std::min(ms, gpuWatch.fullMs * 1.25);
                 const double budget = 1000.0 / 30.0;
@@ -962,7 +1391,7 @@ int main(int argc, char** argv) {
                         // Sure to fit, or close and not tried for a while (the GPU may run slower while it has little to do).
                         const bool fits = guess < budget - 2.5 && (!sizeFails[up] || swapEnd >= sizeBlockedNs[up]);
                         const bool close = guess < budget + 1.5 && swapEnd >= sizeBlockedNs[up];
-                        sizeHigh = fits || close ? sizeHigh + 1 : 0;
+                        sizeHigh = (fits || close) && mayGrow ? sizeHigh + 1 : 0;
                         if (sizeHigh >= (fits ? 3 : 8)) {
                             want = up;
                             sizeRoseNs = swapEnd;
@@ -1001,7 +1430,7 @@ int main(int argc, char** argv) {
                 bool high = false;
                 if (sizeAt > sizeHeatMin && pics >= 29.0 && swapEnd >= sizeBlockedNs[sizeAt - 1] && (!sizeForHeat || heatSmooth == 0 || heatSmooth <= heatHi - 1.5)) {
                     const double more = (double)(sizes[sizeAt - 1].width * sizes[sizeAt - 1].height) / (sizes[sizeAt].width * sizes[sizeAt].height);
-                    high = (1.0 - asleep) * more < 0.85;
+                    high = mayGrow && (1.0 - asleep) * more < 0.85;
                 }
                 sizeLow = low ? sizeLow + 1 : 0;
                 sizeHigh = high ? sizeHigh + 1 : 0;

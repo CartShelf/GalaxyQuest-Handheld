@@ -258,15 +258,36 @@ static bool loadFst() {
 
 static s64 entrySize(u32 entry) {
     FstEntry& fe = sFst[entry];
-    if (fe.size < 0) {
+    s64 size = __atomic_load_n(&fe.size, __ATOMIC_RELAXED);
+    if (size < 0) {
         struct stat st;
         bool found = stat(fe.hostPath.c_str(), &st) == 0;
-        fe.size = found ? (s64)st.st_size : 0;
+        size = found ? (s64)st.st_size : 0;
+        __atomic_store_n(&fe.size, size, __ATOMIC_RELAXED);
         if (!found) {  // (an empty file is a real one: the USA disc has AudioRes/Waves/B109take_0.aw at 0 bytes)
             port_log("dvd: missing file %s", fe.hostPath.c_str());
         }
     }
-    return fe.size;
+    return size;
+}
+
+// All file sizes, looked up from the start in the background.  The first look
+// at a file waits for the SD card, and on a game thread everything waits with
+// it: once for 5 s while a level loaded, the sound too (galaxy135).
+static void sizesMain() {
+    pthread_setname_np(pthread_self(), "dvd-sizes");
+    const int64_t start = port_host_time_ns();
+    int64_t longest = 0;
+    unsigned files = 0;
+    for (u32 i = 1; i < (u32)sFst.size(); i++) {
+        if (sFst[i].isDir) continue;
+        const int64_t t = port_host_time_ns();
+        struct stat st;
+        if (stat(sFst[i].hostPath.c_str(), &st) == 0) __atomic_store_n(&sFst[i].size, (s64)st.st_size, __ATOMIC_RELAXED);
+        longest = std::max(longest, port_host_time_ns() - t);
+        if (++files % 16 == 0) port_host_sleep_ns(2000000);
+    }
+    port_log("dvd: sizes of %u files known after %.1f s, the slowest took %.0f ms", files, (port_host_time_ns() - start) / 1e9, longest / 1e6);
 }
 
 // Case-insensitive lookup of `name` among the children of directory `dir`.
@@ -339,14 +360,52 @@ static std::deque<DVDCommandBlock*> sDone;     // finished, callbacks pending
 static DVDCommandBlock* sActive = nullptr;     // being read by the worker
 static OSThreadQueue sSyncQueue;
 
+// The files kept open, for the read worker only (no lock).  The game reads
+// some thousand different files in a long session and a program may have 1024
+// open, so the one unused for longest makes room for a new one.
+struct OpenFile {
+    u32 entry;
+    u64 used;
+};
+static OpenFile sOpen[64];
+static int sOpenCount = 0;
+static u64 sOpenClock = 0;
+
+static void closeOldest() {
+    int oldest = 0;
+    for (int i = 1; i < sOpenCount; i++) {
+        if (sOpen[i].used < sOpen[oldest].used) oldest = i;
+    }
+    close(sFst[sOpen[oldest].entry].fd);
+    sFst[sOpen[oldest].entry].fd = -1;
+    sOpen[oldest] = sOpen[--sOpenCount];
+}
+
 static int openEntry(u32 entry) {
     FstEntry& fe = sFst[entry];
-    if (fe.fd < 0) {
-        fe.fd = open(fe.hostPath.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fe.fd < 0) {
-            port_log("dvd: open %s failed: %s", fe.hostPath.c_str(), strerror(errno));
+    if (fe.fd >= 0) {
+        for (int i = 0; i < sOpenCount; i++) {
+            if (sOpen[i].entry == entry) sOpen[i].used = ++sOpenClock;
         }
+        return fe.fd;
     }
+    if (sOpenCount == (int)(sizeof(sOpen) / sizeof(sOpen[0]))) closeOldest();
+    fe.fd = open(fe.hostPath.c_str(), O_RDONLY | O_CLOEXEC);
+    while (fe.fd < 0 && (errno == EMFILE || errno == ENFILE) && sOpenCount > 0) {
+        closeOldest();
+        fe.fd = open(fe.hostPath.c_str(), O_RDONLY | O_CLOEXEC);
+    }
+    static unsigned failed = 0;  // in a row
+    if (fe.fd < 0) {
+        // The game asks again at once, for as long as it takes.
+        int error = errno;
+        if (++failed <= 3) port_log("dvd: open %s failed: %s", fe.hostPath.c_str(), strerror(error));
+        if (failed == 100) port_log("STUCK: the game cannot open %s: %s", fe.hostPath.c_str(), strerror(error));
+        if (failed > 3) usleep(20000);
+        return -1;
+    }
+    failed = 0;
+    sOpen[sOpenCount++] = {entry, ++sOpenClock};
     return fe.fd;
 }
 
@@ -449,6 +508,7 @@ void DVDInit(void) {
     port_irq_set_handler(PORT_IRQ_DVD, dvdIrq);
     PortHostAllocScope scope;
     std::thread(workerMain).detach();
+    std::thread(sizesMain).detach();
 }
 
 BOOL DVDFastOpen(s32 entrynum, DVDFileInfo* fileInfo) {

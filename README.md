@@ -66,14 +66,20 @@ ports/
       sys/
 ```
 
+The zip also puts `README.md`, `gameinfo.xml` and `port.json` next to the
+`.sh` file. They do no harm, and you can delete them.
+
 ### 3. Start it
 
-Update the game list or restart the device, then start **Super Mario Galaxy
-(GalaxyQuest)** under Ports.
+Update the game list or restart the device (in CartShelf: Start > Games &
+Library > Rescan games). The game then appears under Ports as **Super Mario
+Galaxy (GalaxyQuest)**; some menus leave out the part in brackets.
 
-**The first start takes patience.** It builds about 900 shaders, which took
-about 12 minutes on an Anbernic RG SP. You can play meanwhile, but the
-save-file screen is slow and some objects appear late. Later starts skip this.
+**The first start can take longer.** On an Anbernic RG SP, finished shaders
+come with the download and the title screen is up after about half a minute.
+Other devices build their own, which can take more than 10 minutes. You can play
+meanwhile, but the save-file screen is slow and some objects appear late.
+Later starts skip this.
 
 ### Controls
 
@@ -81,18 +87,22 @@ Button names are the labels on an Anbernic RG SP.
 
 | Button | Action |
 |--|--|
-| D-Pad | Move Mario, or the pointer on the save files, galaxy map and level list |
+| D-Pad | Move Mario. In menus, step from button to button; on the save files, galaxy map and level list, move the pointer |
 | A | Jump, confirm |
-| B | Shoot star bits |
+| A or B (tap) | Skip through text boxes |
+| B | Crouch, ground pound; back in menus |
 | X | Spin |
 | Y | C button |
-| L1 | Crouch |
-| R1 | 1 button |
+| L1 | Shoot star bits |
+| R1 (hold) + A, B, X, Y | Move the pointer while the D-Pad still moves Mario |
 | R2 (hold) + D-Pad | Move the pointer |
 | L2 (hold) + D-Pad | Turn the camera |
 | Start | Plus button |
 | Select | Minus button |
 | **Menu + Start** | **Quit** |
+
+Sticks on devices that have them should work as on a Wii: the left one moves
+Mario, the right one the pointer. Nobody has tested this yet.
 
 ### If something goes wrong
 
@@ -103,19 +113,28 @@ Button names are the labels on an Anbernic RG SP.
 - Anything else: open an [issue](https://github.com/CartShelf/GalaxyQuest-Handheld/issues) with your device, its system and
   the files `log.txt` and `galaxy.log` from `ports/smgalaxy`.
 
-Your saves are in `ports/smgalaxy/save`. Keep that folder when you update.
+Your saves are in `ports/smgalaxy/save`.
+
+### Updating
+
+Unzip the new `smgalaxy.zip` over the old one. Your `data` and `save` folders
+stay as they are.
+
+**Please update from v0.1.0.** In a long session it could stop on a black
+screen after many levels, and saving might have failed after that.
 
 ## What this version adds
 
 - Fills a 3:2 screen, with buttons mapped to the labels printed on the device
-- D-pad pointer for the save files, the galaxy map and, with R2 held, anywhere
-- Draws a smaller picture where a level is too heavy, to stay near 30 pictures
-  a second
+- D-pad pointer for every menu and, with R2 held, anywhere
+- Aims for 30 pictures a second: draws a smaller picture where a level is too
+  heavy, and fewer pictures when the device is warm (24 to 30 measured at
+  normal clock speeds)
 - Never changes clock speeds, and slows down by itself when the device gets hot
 - Keeps memory use in check over long sessions
 
 The handheld code is in `platform/sp/`. The rest of the changes are in the
-second commit; the first one is GalaxyQuest 0.1.12 as it was, without its
+commits after the first one, which is GalaxyQuest 0.1.12 as it was, without its
 pictures and GitHub workflows.
 
 ## Build from source

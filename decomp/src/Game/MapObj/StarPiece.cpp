@@ -1097,6 +1097,16 @@ void StarPiece::tryGotJudge() {
         bool isPointing = MR::isStarPointerPointing1Por2P(this, "\x8e\xe3", false, false);
         MR::getStarPointerLastPointedPort(this);
 
+#ifdef TARGET_PC
+        // For a button that collects the star bits on screen (off unless asked for).
+        if (port_star_bits_wanted()) {
+            TVec2f screenPos;
+            if (MR::calcScreenPosition(&screenPos, mPosition)) {
+                port_star_bit(this, screenPos.x / (MR::getScreenWidth() * 0.5f) - 1.0f, screenPos.y / (MR::getScreenHeight() * 0.5f) - 1.0f, isPointing);
+            }
+        }
+#endif
+
         if (isPointing == true) {
             goToPlayer(TVec3f(_8C));
         }

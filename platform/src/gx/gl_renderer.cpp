@@ -1,4 +1,10 @@
 #if defined(__ARM_FEATURE_CRC32)
+#ifdef PORT_SP
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -12,6 +18,9 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
+#include <time.h>
+#include <signal.h>
 #include <string.h>
 
 #include <atomic>
@@ -41,6 +50,51 @@ extern "C" int port_mem_resident_mb(void);      // sp_mem.cpp
 extern std::atomic<unsigned> gProgramsKept;     // sp_mem.cpp
 #endif
 namespace gpu {
+#ifdef PORT_SP
+// Building a shader keeps a core at full speed for up to half a second, and the
+// governor gives it the top clock: short peaks of 3 to 5 C on a charging SP
+// (galaxy139, galaxy145).  So while the SP is warm the building thread naps
+// inside a build too: a timer counts its CPU time, and every 5 ms of that its
+// signal handler sleeps for gBuildNapNs.  Only while that is set, so never with
+// one of our locks held.  GALAXY_BUILDNAP=0: off.
+static std::atomic<int64_t> gBuildNapNs{0}, gBuildNapped{0};
+static void onBuildTick(int) {
+    const int64_t nap = gBuildNapNs.load(std::memory_order_relaxed);
+    if (nap <= 0) return;
+    const int err = errno;
+    struct timespec ts = {0, (long)nap};
+    nanosleep(&ts, nullptr);
+    gBuildNapped.fetch_add(nap, std::memory_order_relaxed);
+    errno = err;
+}
+static bool startBuildNaps() {
+    if (getenv("GALAXY_BUILDNAP") && strcmp(getenv("GALAXY_BUILDNAP"), "0") == 0) return false;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = onBuildTick;
+    sa.sa_flags = SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGRTMIN + 8, &sa, nullptr);
+    clockid_t clk;
+    if (pthread_getcpuclockid(pthread_self(), &clk) != 0) return false;
+    struct sigevent sev;
+    memset(&sev, 0, sizeof(sev));
+    sev.sigev_notify = SIGEV_THREAD_ID;
+    sev.sigev_signo = SIGRTMIN + 8;
+    sev._sigev_un._tid = (pid_t)syscall(SYS_gettid);  // sigev_notify_thread_id
+    timer_t timer;
+    if (timer_create(clk, &sev, &timer) != 0) {
+        port_log("gl: no timer for naps while building shaders: %s", strerror(errno));
+        return false;
+    }
+    struct itimerspec its;
+    memset(&its, 0, sizeof(its));
+    its.it_interval.tv_nsec = its.it_value.tv_nsec = 5000000;
+    return timer_settime(timer, 0, &its, nullptr) == 0;
+}
+#endif
+std::atomic<int64_t> gNeededBuildNs{0};  // when a shader the picture waits for was last being built
+std::atomic<bool> gSceneHot{false};  // a scene loads or has just begun on a warm SP (sp_main.cpp)
 std::atomic<float> gDeviceTemp{0.0f};  // degrees C, 0 = unknown (sp_main.cpp)
 
 int gDebugStopAfterDraws = debugEnv("PETARI_GLSTOP") ? atoi(debugEnv("PETARI_GLSTOP")) : -1;
@@ -547,11 +601,14 @@ struct Renderer::Impl {
     // by the render thread when first asked for.  GALAXY_PROGLAZY=0: all
     // are made at the start.
     struct Dormant {
+        const u8* ready = nullptr;  // its place in shaders-ready.bin, or null: bin
+        u32 readyLen = 0;
         GLenum format = 0;
         std::vector<u8> bin;
     };
     std::unordered_map<ShaderUid, Dormant, ShaderUidHash> dormant;
     GLuint wake(const ShaderUid& uid);  // progLock held; 0: none
+    void loadReadyShaders();
     // Back to a binary: programs no picture used for a minute, once more
     // than GALAXY_PROGKEEP (700, 0: never) are live.  Render thread only.
     std::unordered_map<GLuint, u64> progSeen;  // the upload that last used it
@@ -560,6 +617,7 @@ struct Renderer::Impl {
     void restPrograms();
 #endif
     std::unordered_set<ShaderUid, ShaderUidHash> pendingPrograms;
+    std::unordered_set<ShaderUid, ShaderUidHash> soonPrograms;    // a first start needs them in its first minutes (written before the first build is queued)
     std::unordered_set<ShaderUid, ShaderUidHash> neededPrograms;  // asked for by a frame: moved to the front once
     std::deque<ShaderUid> compileQueue;
     std::condition_variable compileCv;
@@ -890,6 +948,9 @@ void Renderer::Impl::init() {
         port_log("copycut: silhouette without a copy: %s", silhouetteProgram ? "yes" : fetchHead ? "no, shader failed" : "no, no framebuffer fetch");
     }
     loadShaderCache();
+#ifdef PORT_SP
+    loadReadyShaders();
+#endif
     ready = true;
 }
 
@@ -1029,11 +1090,100 @@ void Renderer::Impl::loadShaderCache() {
 }
 
 #ifdef PORT_SP
+// Programs finished on the same graphics chip and driver, beside the program
+// (shaders-ready.bin: "PGR1", key size, count, then for each program the hash
+// of its sources, format, place, length and key, then the programs).  With
+// them a first start builds next to nothing: building kept a core busy for a
+// quarter of an hour, heated the SP and cost pictures (galaxy145).  Another
+// driver refuses them, and they are built as before.
+void Renderer::Impl::loadReadyShaders() {
+    if (debugEnv("GALAXY_READYSHADERS") && strcmp(debugEnv("GALAXY_READYSHADERS"), "0") == 0) return;
+    char exe[512];
+    const ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n <= 0) return;
+    std::string path(exe, (size_t)n);
+    path = path.substr(0, path.rfind('/') + 1) + "shaders-ready.bin";
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    const int64_t t0 = port_host_time_ns();
+    struct stat st {};
+    fstat(fd, &st);
+    const size_t size = (size_t)st.st_size;
+    const u8* file = size > 12 ? (const u8*)mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0) : (const u8*)MAP_FAILED;
+    close(fd);
+    if (file == (const u8*)MAP_FAILED) return;
+    struct Entry {
+        u32 hash[2], format, at, len;
+    };
+    const size_t step = sizeof(Entry) + sizeof(ShaderUid);
+    u32 hdr[3];
+    memcpy(hdr, file, sizeof(hdr));
+    if (hdr[0] != 0x31524750 || hdr[1] != sizeof(ShaderUid) || hdr[2] == 0 || sizeof(hdr) + (u64)hdr[2] * step > size) {
+        port_log("gl: shaders-ready.bin isn't usable");
+        munmap((void*)file, size);
+        return;
+    }
+    // Made by this program's own shader writer?  64 spread over the file tell
+    // (2 ms each); GALAXY_READYCHECK=1 (test) looks at every one.
+    const u32 count = hdr[2];
+    const bool checkAll = debugEnv("GALAXY_READYCHECK") && strcmp(debugEnv("GALAXY_READYCHECK"), "1") == 0;
+    const u32 every = checkAll ? 1 : std::max(1u, count / 64);
+    u32 wrong = 0, added = 0;
+    std::vector<ShaderUid> names;
+    for (u32 i = 0; i < count; i++) {
+        Entry e;
+        ShaderUid uid;
+        memcpy(&e, file + sizeof(hdr) + i * step, sizeof(e));
+        memcpy(&uid, file + sizeof(hdr) + i * step + sizeof(e), sizeof(uid));
+        if ((u64)e.at + e.len > size) {
+            wrong++;
+            break;
+        }
+        if (i % every == 0) {
+            const u64 hash = sourceHash(uid);
+            if (memcmp(&hash, e.hash, 8) != 0) wrong++;
+        }
+        if (dormant.count(uid)) continue;
+        Dormant d;
+        d.format = e.format;
+        d.ready = file + e.at;
+        d.readyLen = e.len;
+        dormant[uid] = std::move(d);
+        names.push_back(uid);
+        added++;
+    }
+    bool good = wrong == 0;
+    if (good && !names.empty()) {
+        std::lock_guard<std::mutex> lock(progLock);
+        good = wake(names[0]) != 0;
+    }
+    if (!good) {
+        for (const ShaderUid& uid : names) dormant.erase(uid);
+        munmap((void*)file, size);
+    } else {
+        // Read once at leisure, so that none has to come from the card in play.
+        PortHostAllocScope scope;
+        std::thread([file, size] {
+            pthread_setname_np(pthread_self(), "ready-shaders");
+            volatile u8 sink = 0;
+            for (size_t at = 0; at < size; at += 4096) {
+                sink = sink + file[at];
+                if (at % (1u << 20) == 0) port_host_sleep_ns(50000000);
+            }
+        }).detach();
+    }
+    port_log("gl: shaders-ready.bin: %u of %u programs taken in %.2f s%s", good ? added : 0, count, (port_host_time_ns() - t0) / 1e9,
+             good ? "" : wrong ? ", made for another version of the game program" : ", this graphics driver doesn't know them");
+}
+
 GLuint Renderer::Impl::wake(const ShaderUid& uid) {
     auto it = dormant.find(uid);
     if (it == dormant.end()) return 0;
     GLuint prog = glCreateProgram();
-    glProgramBinary(prog, it->second.format, it->second.bin.data(), (GLsizei)it->second.bin.size());
+    if (it->second.ready)
+        glProgramBinary(prog, it->second.format, it->second.ready, (GLsizei)it->second.readyLen);
+    else
+        glProgramBinary(prog, it->second.format, it->second.bin.data(), (GLsizei)it->second.bin.size());
     GLint ok = 0;
     glGetProgramiv(prog, GL_LINK_STATUS, &ok);
     if (!ok) {
@@ -1178,6 +1328,12 @@ void Renderer::Impl::startCompiler() {
             {
                 std::unique_lock<std::mutex> lock(progLock);
                 compileCv.wait(lock, [&] { return !compileQueue.empty(); });
+#ifdef PORT_SP
+                // While a scene loads or begins on a warm SP only what the
+                // picture waits for is built: a first start reached 70 C as
+                // the storybook began, with the known shaders still building.
+                while (gSceneHot.load() && !neededPrograms.count(compileQueue.front())) compileCv.wait_for(lock, std::chrono::milliseconds(200));
+#endif
                 uid = compileQueue.front();
                 compileQueue.pop_front();
                 if (programs.count(uid)) continue;  // queued twice (program()): built already
@@ -1186,13 +1342,34 @@ void Renderer::Impl::startCompiler() {
 #endif
             }
             const int64_t buildStart = port_host_time_ns();
+#ifdef PORT_SP
+            bool needed;
+            {
+                std::lock_guard<std::mutex> lock(progLock);
+                needed = neededPrograms.count(uid) != 0;
+            }
+            // (A build takes up to half a second: counted from its start and its end.)
+            if (needed) gNeededBuildNs = buildStart;
+#endif
+#ifdef PORT_SP
+            static const bool naps = startBuildNaps();
+            const float hot = gDeviceTemp.load();
+            const bool missing = needed && port_pointer_mode_get() == 25;  // in the world: be quicker
+            gBuildNapped = 0;
+            if (naps) gBuildNapNs = hot >= 64.5f ? (missing ? 8000000 : 15000000) : hot >= 62.0f ? (missing ? 5000000 : 10000000) : hot >= 58.0f ? 5000000 : 0;
+#endif
             GLuint prog = buildProgram(uid);
 #ifdef PORT_SP
             static const bool slim = !(debugEnv("GALAXY_PROGSLIM") && strcmp(debugEnv("GALAXY_PROGSLIM"), "0") == 0);
             if (slim) prog = slimProgram(prog);
 #endif
             glFinish();  // complete before the render context uses it
-            const int64_t built = port_host_time_ns() - buildStart;
+#ifdef PORT_SP
+            gBuildNapNs = 0;
+            const int64_t napped = gBuildNapped.load();
+            const int64_t built = port_host_time_ns() - buildStart - napped;
+            if (needed) gNeededBuildNs = port_host_time_ns();
+#endif
             std::unique_lock<std::mutex> lock(progLock);
             programs[uid] = prog;
 #ifdef PORT_SP
@@ -1214,26 +1391,49 @@ void Renderer::Impl::startCompiler() {
             const float warm = gDeviceTemp.load();
             // (In play at least five times as long as the build: the game comes first.)
             const bool play = !port_in_file_select() && port_scene_idle_ns() < 300000000ll;
-            const int times = !rests || warm < 50.0f ? 0 : warm >= 65.0f ? 15 : play || warm >= 62.0f ? 5 : warm < 58.0f ? 1 : 2;
-            if (times && !compileQueue.empty() && !wanted()) compileCv.wait_for(lock, std::chrono::nanoseconds(std::min<int64_t>(built * times, 3000000000ll)), wanted);
+            // (The title, the storybook and the first area come within minutes of
+            // a first start: those shaders wait less, or they end up missing.)
+            const bool soon = !compileQueue.empty() && soonPrograms.count(compileQueue.front()) != 0;
+            const int times = !rests || warm < 50.0f ? 0 : soon ? (warm >= 64.5f ? 6 : warm >= 62.0f ? 2 : 1) : warm >= 63.0f ? 15 : play || warm >= 62.0f ? 5 : warm < 58.0f ? 1 : 2;
+#ifdef PORT_SP
+            // The ones a picture waits for too, when it gets hot: one core at
+            // full speed took a charging SP from 63.6 to 68.1 C in 3 s as the
+            // title appeared (galaxy139).  Less so in the world, where ground
+            // may be missing until its shader is there; but half the build
+            // time was too little there (galaxy143, the castle path on a
+            // first start: 64.9 to 68.3 C).
+            const bool inWorld = port_pointer_mode_get() == 25;
+            const double pause = !rests ? 0.0 : inWorld ? (warm >= 65.5f ? 2.0 : warm >= 63.0f ? 1.0 : 0.0) : warm >= 64.0f ? 2.0 : warm >= 61.0f ? 1.0 : 0.0;
+            if (pause > 0.0 && wanted()) {
+                lock.unlock();
+                port_host_sleep_ns(std::max<int64_t>(0, std::min<int64_t>((int64_t)(built * pause), 800000000ll) - napped));
+                lock.lock();
+            }
+#endif
+            // (From 65 C the ones nothing asks for yet can wait: each gave a peak of
+            // a degree or two on the castle plaza, galaxy145.)
+            if (times && !compileQueue.empty() && !wanted()) compileCv.wait_for(lock, std::chrono::nanoseconds(warm >= 65.0f && !soon ? (warm >= 66.0f ? 12000000000ll : 6000000000ll) : std::min<int64_t>(built * times, 3000000000ll)), wanted);
             if (compileQueue.empty()) port_log("gl: no shaders left to build");
         }
     });
-    // Shaders met in earlier play (platform/data/shader-keys.bin: "PGK2", key
-    // size, how many come first that are wanted without LOD biases, keys), built in the background too: otherwise an object is missing
-    // while its shader builds the first time it comes into view.
+    // Shaders met in earlier play (platform/data/shader-keys.bin: "PGK3", key
+    // size, how many at the start a first start needs soon, from where and to
+    // where they are wanted without LOD biases, keys), built in the background
+    // too: otherwise an object is missing while its shader builds the first
+    // time it comes into view.
     size_t known = 0;
 #ifdef PORT_SP
     static const unsigned char kKnownKeys[] = {
 #embed "../../data/shader-keys.bin"
     };
-    u32 hdr[3];
+    u32 hdr[5];
     memcpy(hdr, kKnownKeys, sizeof(hdr));
-    if (hdr[0] == 0x324B4750 && hdr[1] == sizeof(ShaderUid)) {
+    if (hdr[0] == 0x334B4750 && hdr[1] == sizeof(ShaderUid)) {
         for (size_t at = sizeof(hdr); at + sizeof(ShaderUid) <= sizeof(kKnownKeys); at += sizeof(ShaderUid)) {
             ShaderUid uid;
             memcpy(&uid, kKnownKeys + at, sizeof(uid));
-            staleUids.push_back(known < hdr[2] ? withoutLodBias(uid) : uid);
+            staleUids.push_back(known >= hdr[3] && known < hdr[4] ? withoutLodBias(uid) : uid);
+            if (known < hdr[2]) soonPrograms.insert(uid);
             known++;
         }
     }

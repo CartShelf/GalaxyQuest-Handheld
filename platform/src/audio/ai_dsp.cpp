@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
 #include <atomic>
 #include <deque>
 #include <mutex>
@@ -233,7 +234,17 @@ static void aiClock() {
     // The game answers an interrupt from its audio thread, which only gets
     // the CPU at the running thread's next safe point, sometimes 10-20 ms
     // later.  The queued audio covers that.
+#ifdef PORT_SP
+    // On the SP it can take longer still (new shaders, loading: a block was
+    // played twice up to twice in ten seconds in the intro).  So more is kept
+    // queued after each such block, up to 64 ms, and less again after a
+    // minute without one.  GALAXY_SOUNDQUEUE=<ms>: that much, always.
+    static const int fixedMs = getenv("GALAXY_SOUNDQUEUE") ? atoi(getenv("GALAXY_SOUNDQUEUE")) : 0;
+    int64_t kTarget = fixedMs > 8 && fixedMs <= 200 ? fixedMs * 1000000ll : 32000000;
+    int64_t calmSince = port_host_time_ns();
+#else
     const int64_t kTarget = 32000000;
+#endif
     // A block waits for the game to latch a new one until the device is down
     // to this (two of the Quest's 4 ms bursts); then the latched block plays
     // again, as on the console.
@@ -271,10 +282,20 @@ static void aiClock() {
                 continue;
             }
             late++;
+#ifdef PORT_SP
+            calmSince = now;
+            if (!fixedMs) kTarget = std::min<int64_t>(kTarget + 16000000, 64000000);
+#endif
             if (++stuckBlocks == 110) port_report_stuck("no new sound for two seconds");
         } else {
             stuckBlocks = 0;
         }
+#ifdef PORT_SP
+        if (!fixedMs && kTarget > 32000000 && now - calmSince > 60000000000ll) {
+            kTarget -= 8000000;
+            calmSince = now - 50000000000ll;  // the next step 10 s later
+        }
+#endif
         answered = sDmaLatched.load();
         u32 addr = sDmaAddr.load();
         frames = sDmaLen.load() / 4;

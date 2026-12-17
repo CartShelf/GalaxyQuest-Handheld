@@ -335,7 +335,16 @@ void recordStep(const PlayStep& s) {
 static std::atomic<bool> sFileSelect{false};
 extern "C" int port_in_file_select(void) { return sFileSelect.load(); }
 
+// Whether the level now played was also the one before it (a lost life).
+static std::atomic<bool> sStageAgain{false};
+extern "C" int port_stage_again(void) { return sStageAgain.load(); }
+
 extern "C" void port_play_stage(const char* stage, int scenario) {
+    {
+        static char last[64] = "";
+        sStageAgain = stage && !strcmp(last, stage);
+        snprintf(last, sizeof(last), "%s", stage ? stage : "");
+    }
     sFileSelect = !strcmp(stage, "FileSelect");
     playInit();
     sPlayerKnown = false;

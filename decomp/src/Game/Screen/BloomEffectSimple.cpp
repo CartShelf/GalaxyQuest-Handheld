@@ -56,10 +56,17 @@ void BloomEffectSimple::draw() const {
 
     ImageEffectLocalUtil::capture(texSpec._0, texSpec._4, texSpec._8, texSpec._C, false, 0);
     ImageEffectLocalUtil::capture(_18, texSpec._4, texSpec._8, GX_TF_RGB565, true, 0);
+#ifdef TARGET_PC
+    // From here to the end marker all drawing is in one corner, which is
+    // copied out again and again (see BloomEffect::postDraw()).
+    port_gx_marker(PORT_GX_MARK_BLOOM_BEGIN);
+#endif
     MR::reinitGX();
     ImageEffectLocalUtil::setupDrawTexture();
     ImageEffectLocalUtil::drawTexture(_18, 4, 0, 255, ImageEffectLocalUtil::TexDrawType_0);
-    ImageEffectLocalUtil::capture(_1C, 4, 0, GX_TF_RGB565, false, 0);
+#ifndef TARGET_PC
+    ImageEffectLocalUtil::capture(_1C, 4, 0, GX_TF_RGB565, false, 0);  // (nothing reads it)
+#endif
 
     switch (mMaskFilter) {
     case 0:
@@ -90,6 +97,9 @@ void BloomEffectSimple::draw() const {
     texSpec.set(_24, 8, 0, GX_TF_RGB565);
     ImageEffectLocalUtil::blurTexture(texSpec._0, texSpec._4, texSpec._8, 8, 0.009f, 1.0f);
     ImageEffectLocalUtil::capture(_28, texSpec._4, texSpec._8, texSpec._C, false, 0);
+#ifdef TARGET_PC
+    port_gx_marker(PORT_GX_MARK_BLOOM_END);
+#endif
     ImageEffectLocalUtil::drawTexture(_20, 4, 0, 255, ImageEffectLocalUtil::TexDrawType_0);
     const u8 alpha = 255.0f * mIntensity * get_10();
     ImageEffectLocalUtil::drawTexture(_28, 1, 0, alpha, ImageEffectLocalUtil::TexDrawType_1);

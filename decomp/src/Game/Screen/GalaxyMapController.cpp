@@ -127,6 +127,11 @@ void GalaxyMapController::kill() {
 
 void GalaxyMapController::movement() {
     LayoutActor::movement();
+#ifdef TARGET_PC
+    if (!MR::isDead(this)) {
+        port_menu_free();
+    }
+#endif
     mMap->movement();
     mMapBackground->movement();
 

@@ -133,6 +133,7 @@ void YesNoController::exeSelecting() {
     }
 
 #ifdef TARGET_PC
+    port_menu_question();
     // The answer is the player's: a cutscene fast-forward stops here, and
     // the A it pressed does not choose.
     if (port_skip_interrupt()) {

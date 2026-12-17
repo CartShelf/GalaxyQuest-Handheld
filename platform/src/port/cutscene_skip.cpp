@@ -23,6 +23,7 @@
 // cutscene or dialogue that follows within a second while A is still held
 // (the next part of the same scene) is skipped on at once.
 #include <atomic>
+#include <mutex>
 
 #include "port/port.h"
 
@@ -99,6 +100,99 @@ void port_skip_set_hold_seconds(float seconds) { sHoldSeconds = seconds; }
 static std::atomic<int> sPointerMode{-1};
 void port_pointer_mode(int mode) { sPointerMode.store(mode, std::memory_order_relaxed); }
 int port_pointer_mode_get(void) { return sPointerMode.load(std::memory_order_relaxed); }
+
+static std::mutex sMenuLock;
+static struct MenuTarget {
+    const void *who, *pane;
+    int64_t seen;
+    PortMenuTarget at;
+} sMenu[32];
+
+void port_menu_target(const void* who, const void* pane, float x, float y, int on) {
+    const int64_t now = port_host_time_ns();
+    std::lock_guard<std::mutex> lock(sMenuLock);
+    MenuTarget* to = &sMenu[0];
+    for (MenuTarget& m : sMenu) {
+        if (m.who == who && m.pane == pane) {
+            to = &m;
+            break;
+        }
+        if (m.seen < to->seen) to = &m;
+    }
+    *to = {who, pane, now, {x, y, on}};
+}
+
+static std::atomic<bool> sBitsWanted{false};
+static std::mutex sBitLock;
+static struct StarBit {
+    const void* who;
+    int64_t seen, skipUntil;
+    float x, y;
+} sBits[128];
+static const void* sBitNow;
+static int64_t sBitSince;
+
+void port_star_bits_want(int on) { sBitsWanted.store(on != 0, std::memory_order_relaxed); }
+int port_star_bits_wanted(void) { return sBitsWanted.load(std::memory_order_relaxed); }
+
+void port_star_bit(const void* who, float x, float y, int gone) {
+    const int64_t now = port_host_time_ns();
+    std::lock_guard<std::mutex> lock(sBitLock);
+    StarBit* to = &sBits[0];
+    for (StarBit& b : sBits) {
+        if (b.who == who) {
+            to = &b;
+            break;
+        }
+        if (b.seen < to->seen) to = &b;
+    }
+    if (to->who != who) *to = {who, 0, 0, 0.0f, 0.0f};
+    to->seen = gone ? 0 : now;
+    to->x = x, to->y = y;
+}
+
+int port_star_bit_next(float* x, float* y) {
+    const int64_t now = port_host_time_ns();
+    std::lock_guard<std::mutex> lock(sBitLock);
+    StarBit* best = nullptr;
+    float bestFar = 0.0f;
+    for (StarBit& b : sBits) {
+        if (!b.seen || now - b.seen > 100000000) continue;
+        if (b.who == sBitNow && b.skipUntil <= now) {
+            if (now - sBitSince < 200000000) {
+                *x = b.x, *y = b.y;
+                return 1;
+            }
+            b.skipUntil = now + 1000000000;
+        }
+        if (b.skipUntil > now) continue;
+        const float far = (b.x - *x) * (b.x - *x) * 2.25f + (b.y - *y) * (b.y - *y);
+        if (!best || far < bestFar) best = &b, bestFar = far;
+    }
+    sBitNow = best ? best->who : nullptr;
+    if (!best) return 0;
+    sBitSince = now;
+    *x = best->x, *y = best->y;
+    return 1;
+}
+
+static std::atomic<int64_t> sMenuQuestion{0};
+void port_menu_question(void) { sMenuQuestion = port_host_time_ns(); }
+int port_menu_is_question(void) { return port_host_time_ns() - sMenuQuestion.load() < 100000000; }
+
+static std::atomic<int64_t> sMenuFree{0};
+void port_menu_free(void) { sMenuFree = port_host_time_ns(); }
+int port_menu_is_free(void) { return port_host_time_ns() - sMenuFree.load() < 200000000; }
+
+int port_menu_targets(PortMenuTarget* out, int max) {
+    const int64_t now = port_host_time_ns();
+    int n = 0;
+    std::lock_guard<std::mutex> lock(sMenuLock);
+    for (const MenuTarget& m : sMenu) {
+        if (m.seen && now - m.seen < 100000000 && n < max) out[n++] = m.at;
+    }
+    return n;
+}
 
 static std::atomic<int> sSceneKind{PORT_SKIP_NONE};
 int port_scene_kind(void) { return sSceneKind.load(std::memory_order_relaxed); }

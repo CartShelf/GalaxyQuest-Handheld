@@ -85,6 +85,13 @@ void LogoScene::draw() const {
     fillColor.b = 255;
     fillColor.a = 255;
 
+#ifdef TARGET_PC
+    // The strap picture is 4:3 on its own white: white to the edges of a
+    // wider screen too, whatever was drawn last.
+    MR::setDefaultViewportAndScissor();
+    GXSetColorUpdate(GX_TRUE);
+    GXSetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_NOOP);
+#endif
     MR::fillScreen(fillColor);
     MR::clearZBuffer();
     MR::drawInitFor2DModel();

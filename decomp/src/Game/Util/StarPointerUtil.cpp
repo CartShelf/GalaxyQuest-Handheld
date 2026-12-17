@@ -2,6 +2,7 @@
 #include "Game/LiveActor/LiveActor.hpp"
 #include "Game/Map/CollisionParts.hpp"
 #include "Game/MapObj/StarPieceDirector.hpp"
+#include "Game/Screen/LayoutCoreUtil.hpp"
 #include "Game/Screen/LayoutManager.hpp"
 #include "Game/Screen/StarPointerController.hpp"
 #include "Game/Screen/StarPointerDirector.hpp"
@@ -21,6 +22,7 @@
 #include "Game/Util/MathUtil.hpp"
 #include "Game/Util/ObjUtil.hpp"
 #include "Game/Util/PlayerUtil.hpp"
+#include "Game/Util/ScreenUtil.hpp"
 #include "Game/Util/SingletonHolder.hpp"
 #include <JSystem/JUtility/JUTVideo.hpp>
 #include <revolution/wpad.h>
@@ -214,11 +216,47 @@ namespace MR {
         return MR::isStarPointerPointing1Por2P(pActor, nullptr, enableTouch, false);
     }
 
-    bool isStarPointerPointingPane(const LayoutActor* pActor, const char* pLayoutName, s32 channel, bool enableTouch, const char* pStrength) {
-        if (::getStarPointerLayout(channel)->mIsPointerValid) {
-            return isStarPointerPointingPaneForMeterLayout(pActor, pLayoutName, channel, enableTouch, pStrength);
+#ifdef TARGET_PC
+    // Tells the port where this button is, for a d-pad in menus.
+    static void reportMenuPane(const LayoutActor* pActor, const char* pLayoutName, bool isOn) {
+        const nw4r::lyt::Pane* pPane = pActor->getLayoutManager()->findPaneByName(pLayoutName);
+        if (pPane == nullptr) {
+            return;
         }
-        return false;
+
+        // The middle of the pane, in the layout's coordinates ...
+        const s32 horizontal = static_cast< u8 >(pPane->mBasePosition % 3), vertical = static_cast< u8 >(pPane->mBasePosition / 3);
+        TVec3f middle((1 - horizontal) * 0.5f * pPane->mSize.width, (vertical - 1) * 0.5f * pPane->mSize.height, 0.0f);
+        Mtx mtx;
+        PSMTXCopy(pPane->mGlbMtx, mtx);
+        PSMTXMultVec(mtx, &middle, &middle);
+
+        // ... and back to the screen's, the other way round from LayoutManager::isPointing().
+        TVec2f zero(0.0f, 0.0f), hundred(100.0f, 100.0f), from, to;
+        MR::convertScreenPosToLayoutPos(&from, zero);
+        MR::convertScreenPosToLayoutPos(&to, hundred);
+        const f32 scaleX = (to.x - from.x) / 100.0f, scaleY = (to.y - from.y) / 100.0f;
+        if (scaleX == 0.0f || scaleY == 0.0f) {
+            return;
+        }
+
+        const f32 halfWidth = MR::getScreenWidth() * 0.5f;
+        const f32 halfHeight = static_cast< s32 >(JUTVideo::getManager()->getEfbHeight()) * 0.5f;
+        port_menu_target(pActor, pLayoutName, (middle.x - from.x) / scaleX / halfWidth - 1.0f, (middle.y - from.y) / scaleY / halfHeight - 1.0f, isOn);
+    }
+#endif
+
+    bool isStarPointerPointingPane(const LayoutActor* pActor, const char* pLayoutName, s32 channel, bool enableTouch, const char* pStrength) {
+        bool isOn = false;
+        if (::getStarPointerLayout(channel)->mIsPointerValid) {
+            isOn = isStarPointerPointingPaneForMeterLayout(pActor, pLayoutName, channel, enableTouch, pStrength);
+        }
+#ifdef TARGET_PC
+        if (channel == WPAD_CHAN0 && (port_pointer_mode_get() < StarPointerMode_DemoWithStarPointer || port_menu_is_question())) {
+            reportMenuPane(pActor, pLayoutName, isOn);
+        }
+#endif
+        return isOn;
     }
 
     bool isStarPointerPointingPaneForMeterLayout(const LayoutActor* pActor, const char* pLayoutName, s32 channel, bool enableTouch,
