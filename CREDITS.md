@@ -25,10 +25,15 @@ This version exists because other people published their work. Thank you!
   star ball with the D-pad. They were written anew for this code base, and
   no code was copied. Jumping straight to levels and replaying recorded
   button presses for tests also follows Producdevity's advice.
-- **[Dolphin Emulator](https://github.com/dolphin-emu/dolphin)** (GPL-2.0 or
-  later): its documentation of the Wii's graphics and sound hardware, which
-  GalaxyQuest's renderer and sound mixer follow. GalaxyQuest's converter also
-  uses DolphinTool, a separate program, to read discs.
+- **[Dolphin Emulator](https://github.com/dolphin-emu/dolphin)** by the
+  Dolphin Emulator Project (GPL-2.0 or later): GalaxyQuest's renderer and
+  sound mixer follow its documentation of the Wii's graphics and sound
+  hardware, and two pieces of their code come from Dolphin: the TEV compare
+  expressions in `platform/src/gx/gl_shadergen.cpp` and the pattern set-up in
+  `platform/src/audio/dsp_mixer.cpp`. Because of them this repository is
+  GPL-3.0-or-later: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+  GalaxyQuest's converter also uses DolphinTool, a separate program, to read
+  discs.
 
 ## Also in this repository
 
@@ -44,6 +49,7 @@ handheld program does not contain them.
 
 ## What the handheld program uses
 
+- Dolphin's code in the two files above (GPL-2.0 or later)
 - SDL2 (zlib license), from the device
 - libstdc++ and libgcc from GCC 14 (GPL-3.0 or later with the GCC Runtime
   Library Exception), linked in

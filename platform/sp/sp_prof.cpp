@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// GalaxyQuest Handheld: see LICENSE and THIRD_PARTY_NOTICES.md.
 // PETARI_PROF=<thread names, comma separated> (profiling only): samples the
 // named threads' program counters about 1000 times a second of their CPU time
 // and logs the most frequent addresses every 20 s ("prof <thread>: ...").

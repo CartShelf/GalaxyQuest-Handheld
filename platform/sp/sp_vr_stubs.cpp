@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// GalaxyQuest Handheld: see LICENSE and THIRD_PARTY_NOTICES.md.
 // The VR layer's hooks (platform/include/port/compat.h) for a flat screen: the game draws and plays as on the
 // console.  Nothing here is ever "in VR", so every query answers no and every report is dropped.
 #include "port/compat.h"

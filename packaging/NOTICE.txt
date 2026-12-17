@@ -1,0 +1,29 @@
+galaxy.aarch64 is GalaxyQuest Handheld, licensed under the GNU General Public
+License, version 3 or (at your option) any later version: LICENSE.txt.
+Source of this version: https://github.com/CartShelf/GalaxyQuest-Handheld
+(the release's tag).
+
+It is built from:
+
+- GalaxyQuest by bigmak94, The Unlicense: LICENSE-GalaxyQuest.txt
+  https://github.com/bigmak94/GalaxyQuest
+- Petari by the SMGCommunity, CC0 1.0: LICENSE-Petari.txt
+  https://github.com/SMGCommunity/Petari
+- Code derived from the Dolphin Emulator, Copyright 2008 Dolphin Emulator
+  Project, GPL-2.0 or later (used here under version 3: LICENSE.txt), in
+  GalaxyQuest's shader generator and sound mixer.
+  https://github.com/dolphin-emu/dolphin
+
+It also contains parts of libstdc++ and libgcc from GCC 14, linked in
+statically. Copyright (C) Free Software Foundation, Inc. They are licensed
+under the GNU General Public License version 3 or later with the GCC Runtime
+Library Exception, version 3.1.
+  https://www.gnu.org/licenses/gcc-exception-3.1.html
+
+Ideas, but no code, came from Producdevity's galaxy-linux-arm-port and
+Starlet (both GPL-3.0).
+  https://github.com/Producdevity/galaxy-linux-arm-port
+  https://github.com/Producdevity/starlet
+
+SDL2, OpenGL ES, EGL and the C library come from the device and are not
+included. No game data is included.

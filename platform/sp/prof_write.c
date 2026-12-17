@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// GalaxyQuest Handheld: see LICENSE and THIRD_PARTY_NOTICES.md.
 // Writes the counters of a profile-generating build (cmake -DGALAXY_PGO=generate)
 // to GALAXY_PROFILE_OUT every 20 seconds and when the game quits, as a raw
 // profile for llvm-profdata.

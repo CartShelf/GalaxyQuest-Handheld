@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// From GalaxyQuest (The Unlicense), with GalaxyQuest Handheld's changes. The
+// TEV compare-mode expressions below ("comp16", "comp24", the tables in the
+// colour and alpha combiners) are derived from Dolphin Emulator's
+// Source/Core/VideoCommon/PixelShaderGen.cpp, Copyright 2008 Dolphin Emulator
+// Project, GPL-2.0-or-later. This file is therefore under GPL-2.0-or-later and
+// is used in this program under GPL-3.0-or-later: see THIRD_PARTY_NOTICES.md.
 #include <algorithm>
 // GLSL ES 3.2 generation for the GX pipeline.
 #include "gl_shadergen.h"
@@ -1393,6 +1400,7 @@ std::string genFragmentShader(const ShaderUid& u) {
             if (bias != 3) {
                 expr = tevRegular("rgb", bias, sub, scale, false);
             } else {
+                // Derived from Dolphin (PixelShaderGen.cpp, GPL-2.0-or-later).
                 static const char* cmp[8] = {
                     "((tevin_a.r > tevin_b.r) ? tevin_c.rgb : TI3(0))",
                     "((tevin_a.r == tevin_b.r) ? tevin_c.rgb : TI3(0))",
@@ -1419,6 +1427,7 @@ std::string genFragmentShader(const ShaderUid& u) {
             if (bias != 3) {
                 expr = tevRegular("a", bias, sub, scale, true);
             } else {
+                // Derived from Dolphin (PixelShaderGen.cpp, GPL-2.0-or-later).
                 static const char* cmp[8] = {
                     "((tevin_a.r > tevin_b.r) ? tevin_c.a : K(0))",
                     "((tevin_a.r == tevin_b.r) ? tevin_c.a : K(0))",

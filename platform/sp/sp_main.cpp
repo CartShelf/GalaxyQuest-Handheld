@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// GalaxyQuest Handheld: see LICENSE and THIRD_PARTY_NOTICES.md.
 #include <sys/uio.h>
 #include <time.h>
 #include <algorithm>

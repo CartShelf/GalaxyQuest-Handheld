@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// GalaxyQuest Handheld: see LICENSE and THIRD_PARTY_NOTICES.md.
 // GALAXY_MEMLOG=<seconds>: what the game's memory goes to, in the log every
 // so many seconds.  The long test of 2026-12-17 ran out of memory after eight
 // levels.

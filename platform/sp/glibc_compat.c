@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// GalaxyQuest Handheld: see LICENSE and THIRD_PARTY_NOTICES.md.
 /* The SP firmware's glibc is 2.31; GCC 14's C++ runtime and unwinder (linked in statically) were built
  * against a newer one.  What they need that 2.31 lacks, kept hidden inside the executable. */
 #if defined(__linux__) && !defined(__ANDROID__)

@@ -139,5 +139,11 @@ describe the VR version. They were not tested here.
 
 ## License
 
-[The Unlicense](LICENSE), like GalaxyQuest. Petari is CC0 1.0. Other parts keep
-their own licenses: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+[GPL-3.0-or-later](LICENSE). Two files from GalaxyQuest contain code derived
+from the [Dolphin Emulator](https://github.com/dolphin-emu/dolphin)
+(GPL-2.0-or-later), so the program as a whole is GPL. The other parts keep
+their own licenses: GalaxyQuest is [The Unlicense](LICENSES/Unlicense-GalaxyQuest.txt),
+Petari is [CC0 1.0](decomp/LICENSE-Petari.txt), and the rest is listed in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+The source of each release is this repository at the release's tag.
