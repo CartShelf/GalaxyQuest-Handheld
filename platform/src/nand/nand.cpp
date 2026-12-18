@@ -2,16 +2,22 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <string>
+#include <thread>
 
 #include "port/heap_routing.h"
 #include "port/port.h"
 #include "revolution/nand.h"
+#include "revolution/os.h"
 
 static std::string sNandRoot;
 static const char kHomeDir[] = "/title/00010000/524d4750/data";
@@ -53,6 +59,59 @@ static s32 errnoToNand(int e) {
     default:
         return NAND_RESULT_UNKNOWN;
     }
+}
+
+// Waiting until a written file is on the card.  That can take from a tenth of a
+// second to almost two, and the game's threads share one CPU: sound and
+// picture stood still that long at every save.  A thread of its own waits for
+// the card; the game's NAND thread sleeps until then, and the others go on.
+static std::mutex sSyncMutex;
+static std::condition_variable sSyncCv;
+static int sSyncFd = -1;                 // to be written out by the worker
+static std::atomic<bool> sSyncDone{true};
+static OSThreadQueue sSyncWaiters;
+
+static void syncMain() {
+    pthread_setname_np(pthread_self(), "nand-sync");
+    for (;;) {
+        int fd;
+        {
+            std::unique_lock<std::mutex> lk(sSyncMutex);
+            sSyncCv.wait(lk, [] { return sSyncFd >= 0; });
+            fd = sSyncFd;
+            sSyncFd = -1;
+        }
+        fsync(fd);
+        sSyncDone = true;
+        port_irq_raise(PORT_IRQ_NAND);
+    }
+}
+
+static void syncFile(int fd) {
+    static bool started = false;
+    const BOOL enabled = OSDisableInterrupts();
+    if (!sSyncDone) {  // (another thread's file: the game has only one that writes)
+        OSRestoreInterrupts(enabled);
+        fsync(fd);
+        return;
+    }
+    if (!started) {
+        started = true;
+        OSInitThreadQueue(&sSyncWaiters);
+        port_irq_set_handler(PORT_IRQ_NAND, [] { OSWakeupThread(&sSyncWaiters); });
+        PortHostAllocScope scope;
+        std::thread(syncMain).detach();
+    }
+    const int64_t t0 = port_host_time_ns();
+    sSyncDone = false;
+    {
+        std::lock_guard<std::mutex> lk(sSyncMutex);
+        sSyncFd = fd;
+    }
+    sSyncCv.notify_one();
+    while (!sSyncDone) OSSleepThread(&sSyncWaiters);
+    OSRestoreInterrupts(enabled);
+    port_log("nand: a saved file was on the card after %d ms", (int)((port_host_time_ns() - t0) / 1000000));
 }
 
 extern "C" {
@@ -109,7 +168,7 @@ s32 NANDPrivateOpen(const char* path, NANDFileInfo* info, u8 mode) { return NAND
 s32 NANDClose(NANDFileInfo* info) {
     if (info->fileDescriptor >= 0) {
         if (info->accType != NAND_ACCESS_READ) {
-            fsync(info->fileDescriptor);
+            syncFile(info->fileDescriptor);
         }
         close(info->fileDescriptor);
         info->fileDescriptor = -1;

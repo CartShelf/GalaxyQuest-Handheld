@@ -344,6 +344,7 @@ extern "C" void port_play_stage(const char* stage, int scenario) {
         static char last[64] = "";
         sStageAgain = stage && !strcmp(last, stage);
         snprintf(last, sizeof(last), "%s", stage ? stage : "");
+        port_log("level: %s scenario %d%s", last, scenario, sStageAgain ? ", again" : "");
     }
     sFileSelect = !strcmp(stage, "FileSelect");
     playInit();

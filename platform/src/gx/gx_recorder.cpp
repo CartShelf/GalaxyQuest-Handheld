@@ -37,7 +37,7 @@ std::unique_ptr<Frame> FrameQueue::publish(std::unique_ptr<Frame> f) {
         std::lock_guard<std::mutex> lock(mLock);
         mFree.emplace_back(const_cast< Frame* >(p));
     });
-    std::unique_ptr<Frame> next;
+    std::unique_ptr<Frame> next, idle;
     {
         std::lock_guard<std::mutex> lock(mLock);
         mLatestNumber.store(raw->number);
@@ -46,7 +46,16 @@ std::unique_ptr<Frame> FrameQueue::publish(std::unique_ptr<Frame> f) {
             next = std::move(mFree.back());
             mFree.pop_back();
         }
+        // One that was needed only for a moment is not kept, with its buffers
+        // and the textures of its picture (it went on the bottom of the pile).
+        for (auto& p : mFree) p->unused++;
+        if (!mFree.empty() && mFree.front()->unused > 600) {
+            idle = std::move(mFree.front());
+            mFree.erase(mFree.begin());
+        }
     }
+    const bool dropped = idle != nullptr;
+    idle.reset();
     // `shared` (the previous latest) is released outside the lock.
     shared.reset();
     if (void (*listener)() = mListener.load()) {
@@ -54,6 +63,14 @@ std::unique_ptr<Frame> FrameQueue::publish(std::unique_ptr<Frame> f) {
     }
     if (!next) {
         next.reset(new Frame());
+    }
+    next->unused = 0;
+    {
+        PortHostAllocScope host;
+        const size_t back = mCmdsTrim.empty(next->cmds) + mVertsTrim.empty(next->verts);
+        if (back >= (size_t)1 << 20 || dropped) {
+            port_log("memory: recording buffers made smaller, %zu MB back%s", back >> 20, dropped ? ", one frame dropped" : "");
+        }
     }
     next->clear();
     return next;

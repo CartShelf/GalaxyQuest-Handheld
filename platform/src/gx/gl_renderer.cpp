@@ -495,6 +495,7 @@ struct Builder {
     CameraInfo cam;
     u32 clearAR = 0, clearGB = 0, clearZ = 0xFFFFFF;
     u32 nativeW = 640, nativeH = 456;
+    BufferTrim trimItems, trimRows, trimRecs, trimStates, trimVtxRec, trimIndices;
 
     // Shadows of the GPU registers.
     u32 bp[256];
@@ -2567,14 +2568,14 @@ void Builder::appendIndices(u32 kind, u32 base, u32 count) {
 
 void Builder::build(std::shared_ptr<const Frame> frame, Prepared& out) {
     const Frame& f = *frame;
-    items.clear();
+    trimItems.empty(items);
     uids.clear();
     uidIndex.clear();
-    rows.clear();
-    recs.clear();
-    states.clear();
-    vtxRec.clear();
-    indices.clear();
+    trimRows.empty(rows);
+    trimRecs.empty(recs);
+    trimStates.empty(states);
+    trimVtxRec.empty(vtxRec);
+    trimIndices.empty(indices);
     meshRuns.clear();
     stateIndex.clear();
     pixLast.clear();

@@ -128,8 +128,9 @@ screen after many levels, and saving might have failed after that.
 - Fills a 3:2 screen, with buttons mapped to the labels printed on the device
 - D-pad pointer for every menu and, with R2 held, anywhere
 - Aims for 30 pictures a second: draws a smaller picture where a level is too
-  heavy, and fewer pictures when the device is warm (24 to 30 measured at
-  normal clock speeds)
+  heavy, and when the device gets warm first a smaller picture, then a lighter
+  glow, and only then fewer pictures (28.6 to 29.4 on average in six heavy
+  levels at normal clock speeds)
 - Never changes clock speeds, and slows down by itself when the device gets hot
 - Keeps memory use in check over long sessions
 

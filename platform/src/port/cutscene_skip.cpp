@@ -94,6 +94,9 @@ void endForward(const char* why) {
 }  // namespace
 
 extern "C" {
+static std::atomic<bool> sGlowOff{false};
+void port_glow_off_set(int off) { sGlowOff = off != 0; }
+int port_glow_off(void) { return sGlowOff.load(); }
 
 void port_skip_set_hold_seconds(float seconds) { sHoldSeconds = seconds; }
 

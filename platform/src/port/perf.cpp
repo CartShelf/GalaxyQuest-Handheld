@@ -1,6 +1,6 @@
 // Frame-time statistics for the game thread and the renderer, logged every
 // 10 s: always with PETARI_PERFLOG=1, otherwise only while the game runs
-// below 58 fps (so the headset's log shows slowdowns).
+// below 58 fps or draws below 28.5 (so the headset's log shows slowdowns).
 #include <stdlib.h>
 
 #include <atomic>
@@ -36,7 +36,7 @@ bool alwaysLog() {
 void report(int64_t now) {
     double secs = (now - sWindowStart) / 1e9;
     double fps = sFrames / secs;
-    if (alwaysLog() || fps < 58.0) {
+    if (alwaysLog() || fps < 58.0 || sRenderFrames / secs < 28.5) {
         port_log("perf: game %.1f fps, work %.1f ms avg %.1f max (GX recording %.1f avg); renderer %.1f fps, cpu %.1f ms avg %.1f max, "
                  "upload %.1f avg, prepare %.1f avg %.1f max",
                  fps, sWork.avg(), sWork.max, sRecord.avg(), sRenderFrames / secs, sRenderCpu.avg(), sRenderCpu.max, sUpload.avg(), sPrepare.avg(),
@@ -71,7 +71,10 @@ void port_perf_frame_work_done(void) {
     std::lock_guard<std::mutex> lock(sLock);
     int64_t now = port_host_time_ns();
     if (sFrameStart) {
-        sWork.add((now - sFrameStart) / 1e6);
+        const double ms = (now - sFrameStart) / 1e6;
+        sWork.add(ms);
+        // (A play log showed one of 1.7 s, and nothing said where.)
+        if (ms >= 250.0) port_log("perf: one update of the game took %.0f ms", ms);
         sRecord.add(sRecordThisFrame / 1e6);
         sView.add(sViewThisFrame / 1e6);
         sFrames++;

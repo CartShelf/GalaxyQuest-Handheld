@@ -7,6 +7,7 @@
 
 #include <stdint.h>
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -35,6 +36,37 @@ struct NoInitAllocator : std::allocator<T> {
     }
 };
 using WordBuffer = std::vector<uint32_t, NoInitAllocator<uint32_t>>;
+
+// Empties a buffer that is used again for every frame.  One burst (a frame of
+// 1.9 million vertex words against the usual 0.1) left each of several buffers
+// at its size for good: 90 MB over 42 levels.  What is more than four times
+// the most used in the last 150 to 300 frames goes back to the system.
+struct BufferTrim {
+    size_t last = 0, now = 0;
+    int frames = 0;
+    bool known = false;
+    template <class V>
+    size_t empty(V& v) {  // bytes given back
+        now = std::max(now, v.size());
+        if (++frames >= 150) {
+            last = now;
+            now = 0;
+            frames = 0;
+            known = true;
+        }
+        const size_t unit = sizeof(typename V::value_type);
+        const size_t want = std::max(std::max(last, now) * 2, ((size_t)1 << 20) / unit);
+        size_t back = 0;
+        if (known && v.capacity() > want * 2) {
+            back = (v.capacity() - want) * unit;
+            V smaller;
+            smaller.reserve(want);
+            v.swap(smaller);
+        }
+        v.clear();
+        return back;
+    }
+};
 
 // Decoded vertex layout (flags stored with each draw).  Every attribute
 // occupies whole 32-bit words: position (3 floats), position matrix index
@@ -180,6 +212,7 @@ struct Frame {
     uint64_t number = 0;
     uint32_t xfbCopies = 0;  // EFB->XFB copies in this frame
     uint32_t draws = 0;
+    uint32_t unused = 0;     // frames published since this one was last needed
 
     void clear() {
         cmds.clear();
@@ -209,6 +242,7 @@ private:
     std::mutex mLock;
     std::shared_ptr<const Frame> mLatest;
     std::vector<std::unique_ptr<Frame>> mFree;
+    BufferTrim mCmdsTrim, mVertsTrim;
     std::atomic<uint64_t> mLatestNumber{0};
     std::atomic<void (*)()> mListener{nullptr};
 };

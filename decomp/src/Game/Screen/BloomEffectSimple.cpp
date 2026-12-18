@@ -48,6 +48,11 @@ void BloomEffectSimple::draw() const {
     if (!isSomething()) {
         return;
     }
+#ifdef TARGET_PC
+    if (port_glow_off()) {
+        return;  // (the screen as drawn, without the glow on top)
+    }
+#endif
 
     CopyFilterNegater copyFilterNegator;
 

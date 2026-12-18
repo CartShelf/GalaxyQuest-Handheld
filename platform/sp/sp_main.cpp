@@ -1063,12 +1063,19 @@ int main(int argc, char** argv) {
         static const bool heatGuard = envOr("GALAXY_HEATGUARD", "1") != "0";
         static const double heatHi = atof(envOr("GALAXY_HEAT_HI", "66.5").c_str());
         static int heatLevel = 0;
-        static int64_t heatCheckNs = 0, heatStepNs = 0, heatFreeNs = 0, heatHoldNs = 6000000000ll;
+        static int64_t heatCheckNs = 0, heatStepNs = 0, heatFreeNs = 0, heatHoldNs = 6000000000ll, heatWaitNs = 0;
+        static bool glowOff = false;
         static double heatSmooth = 0, heatNow = 0, heatHist[8] = {0};
         static int heatHistAt = 0;
         // The game itself slows down only at the last two, when fewer pictures
         // did not stop the heat: slower play is the worst of it.
-        static const int kPicCap[] = {0, 24, 20, 18, 15, 15, 15};
+        // GALAXY_GUARD=1: as up to galaxy165.  2 (default): the smallest
+        // picture comes first, then 28 instead of 24 (long stays in the
+        // Observatory and Beach Bowl went back and forth between 24 and 30
+        // for minutes).
+        static const bool oldGuard = envOr("GALAXY_GUARD", "2") == "1";
+        static const int kPicCapOld[] = {0, 24, 20, 18, 15, 15, 15}, kPicCapNew[] = {0, 28, 24, 20, 18, 15, 15};
+        const int* const kPicCap = oldGuard ? kPicCapOld : kPicCapNew;
         static const double kGameHz[] = {59.94, 59.94, 59.94, 59.94, 59.94, 48, 36};
         if (heatGuard && port_host_time_ns() - heatCheckNs > 1000000000ll) {
             heatCheckNs = port_host_time_ns();
@@ -1092,7 +1099,7 @@ int main(int argc, char** argv) {
                 bool cooling = heatHistAt > 4 && heatSmooth < before - 0.05;
                 int64_t since = heatCheckNs - heatStepNs;
                 int want = heatLevel;
-                if (heatLevel < 6 && ((tc >= heatHi + 1.0 && since > 2000000000ll) || (heatSmooth >= heatHi && !cooling && since > 6000000000ll))) {
+                if (heatLevel < 6 && ((tc >= heatHi + 1.0 && since > 2000000000ll) || (heatSmooth >= heatHi && !cooling && since > 6000000000ll && heatCheckNs > heatWaitNs))) {
                     want = heatLevel + 1;
                 } else if (heatLevel == 0 && chargingNow() && heatSmooth >= heatHi - 1.5 && !cooling && since > 6000000000ll) {
                     // Charging, the first step comes sooner: from 65 C a few
@@ -1105,6 +1112,15 @@ int main(int argc, char** argv) {
                 // guard went off and on, each time up to 68 C (galaxy142,
                 // Beach Bowl on the charger).  When it has to come back within
                 // a minute, it stays three times as long, 3 minutes at most.
+                // A new level does not inherit the last one's caution: while it
+                // loads the hold is the usual one, and a cooled SP starts free
+                // (galaxy164: the last Bowser fight at 62.7 to 64.5 C held at 24
+                // for 44 s by the Dreadnought's guard).
+                if (!oldGuard && port_scene_idle_ns() > 400000000ll) {
+                    heatHoldNs = 6000000000ll;
+                    heatFreeNs = 0;
+                    if (heatLevel > 0 && want >= heatLevel && heatSmooth <= heatHi - 2.0 && since > 2000000000ll) want = 0;
+                }
                 if (heatLevel == 1 && want == 0) heatFreeNs = heatCheckNs;
                 if (heatLevel == 0 && want == 1) heatHoldNs = heatFreeNs && heatCheckNs - heatFreeNs < 60000000000ll ? std::min<int64_t>(heatHoldNs * 3, 180000000000ll) : 6000000000ll;
                 // Charging, the picture gets smaller as soon as the SP is warm
@@ -1121,11 +1137,35 @@ int main(int argc, char** argv) {
                         sizeHeatNs = heatCheckNs;
                         port_log("autoscale: %.1f C (smoothed %.1f), now at most %dx%d", tc, heatSmooth, sizes[sizeHeatMin].width, sizes[sizeHeatMin].height);
                         if (sizeAt < sizeHeatMin) setSize(sizeHeatMin);
-                    } else if ((!cools || heatSmooth <= warmAt - 2.0) && held > 30000000000ll && sizeHeatMin > 0) {
+                    } else if ((oldGuard ? !cools || heatSmooth <= warmAt - 2.0 : heatSmooth <= std::min(cools ? warmAt - 2.0 : 99.0, heatHi - 2.5)) &&
+                               held > 30000000000ll && sizeHeatMin > 0) {
                         sizeHeatMin--;
                         sizeHeatNs = heatCheckNs;
                         port_log("autoscale: %.1f C (smoothed %.1f), up to %dx%d again", tc, heatSmooth, sizes[sizeHeatMin].width, sizes[sizeHeatMin].height);
                     }
+                }
+                if (!oldGuard && autoScale && want > heatLevel && heatLevel == 0 && sizeAt + 1 < sizes.size() && tc < heatHi + 1.5) {
+                    // The smallest picture first, for at least half a minute.
+                    sizeHeatMin = sizes.size() - 1;
+                    sizeHeatNs = heatCheckNs;
+                    port_log("autoscale: %.1f C (smoothed %.1f): %dx%d -> %dx%d instead of fewer pictures", tc, heatSmooth, sizes[sizeAt].width,
+                             sizes[sizeAt].height, sizes[sizeHeatMin].width, sizes[sizeHeatMin].height);
+                    setSize(sizeHeatMin);
+                    heatStepNs = heatCheckNs;
+                    heatWaitNs = heatCheckNs + 20000000000ll;  // (a smaller picture takes a while to show in the heat)
+                    want = heatLevel;
+                } else if (!oldGuard && want > heatLevel && heatLevel == 0 && !glowOff && tc < heatHi + 1.5) {
+                    glowOff = true;
+                    port_glow_off_set(1);
+                    port_log("heat: %.1f C (smoothed %.1f): the glow is left out instead of fewer pictures", tc, heatSmooth);
+                    heatStepNs = heatCheckNs;
+                    heatWaitNs = heatCheckNs + 20000000000ll;
+                    want = heatLevel;
+                } else if (glowOff && heatLevel == 0 && heatSmooth <= heatHi - 2.5 && heatCheckNs - heatStepNs > 30000000000ll) {
+                    glowOff = false;
+                    port_glow_off_set(0);
+                    heatStepNs = heatCheckNs;
+                    port_log("heat: %.1f C (smoothed %.1f): the glow is back", tc, heatSmooth);
                 }
                 if (sizeForHeat && want > heatLevel && heatLevel == 0 && sizeAt + 1 < sizes.size() && tc < heatHi + 1.5) {
                     port_log("autoscale: %.1f C (smoothed %.1f): %dx%d -> %dx%d instead of fewer pictures", tc, heatSmooth, sizes[sizeAt].width,
@@ -1208,7 +1248,12 @@ int main(int argc, char** argv) {
         // The same level again, after a lost life, has its shaders and is no
         // such peak: at 61 C those lives cost 10 slow seconds each (galaxy153).
         const bool again = port_stage_again();
-        const double warmFrom = again ? 63.0 : chargingNow() ? 57.0 : 61.0;
+        // GALAXY_EASE=1: the limits of galaxy139 to galaxy163.  They were set
+        // when new shaders still had to be built here; with finished ones the
+        // peaks are lower, and most levels, 42 in a row on a hot SP, lost
+        // their first 30 to 60 seconds to them with the processor half idle.
+        static const bool oldEase = envOr("GALAXY_EASE", "2") == "1";
+        const double warmFrom = again ? 63.0 : oldEase ? (chargingNow() ? 57.0 : 61.0) : chargingNow() ? 60.0 : 62.5;
         const bool sceneWarm = heatNow >= warmFrom;
         // After that, up to 24 and then 30 as the temperature allows: going
         // straight to 30 at 66 C ended in 68 (galaxy139).
@@ -1216,11 +1261,28 @@ int main(int argc, char** argv) {
         static int64_t easeStepNs = 0;
         if (!sceneRest || sceneNew || sceneTour) easeFps = 0;
         if (sceneRest && sceneTaken && sceneWarm && !easeFps) {
-            easeFps = 20;
+            easeFps = oldEase || heatNow >= 65.0 ? 20 : 24;
             easeStepNs = sceneNow;
-            port_log("heat: %.1f C as play begins, 20 pictures a second at first", heatNow);
+            port_log("heat: %.1f C as play begins, %d pictures a second at first", heatNow, easeFps);
+            // A smaller picture for the next half minute makes up for it.
+            if (!oldEase && autoScale && sizeAt + 1 < sizes.size() && sizeHeatMin <= sizeAt) {
+                sizeHeatMin = sizeAt + 1;
+                sizeHeatNs = sceneNow;
+                setSize(sizeHeatMin);
+                port_log("autoscale: %dx%d while play begins warm", sizes[sizeAt].width, sizes[sizeAt].height);
+            }
         }
-        if (easeFps && sceneNow - easeStepNs > 5000000000ll) {
+        if (easeFps && !oldEase && sceneNow - easeStepNs > 4000000000ll) {
+            // Up again as soon as it is clear that the heat guard's range
+            // stays away: not close to it, or close and not rising.
+            const double hottest = std::max(heatNow, heatSmooth);
+            const bool rising = heatSmooth > heatHist[(heatHistAt + 4) & 7] + 0.2;
+            if (hottest < heatHi - 1.5 || (hottest < heatHi - 0.5 && !rising)) {
+                easeFps = easeFps == 20 ? 24 : 0;
+                easeStepNs = sceneNow;
+                port_log("heat: %.1f C, %d pictures a second now", heatNow, easeFps ? easeFps : baseMaxFps);
+            }
+        } else if (easeFps && oldEase && sceneNow - easeStepNs > 5000000000ll) {
             // (Sooner or later in any case, short of the heat guard's range:
             // the picture is smaller by then.)
             const double hottest = std::max(heatNow, heatSmooth);
@@ -1417,30 +1479,33 @@ int main(int argc, char** argv) {
                     sizeWindowNs = swapEnd;
                     sizeFresh = 0;
                 }
-            } else if (!sizeByGpu && span >= (justRose ? 1e9 : 2e9)) {
+            } else if (!sizeByGpu && span >= 1e9) {
+                // (One-second windows; growing takes ten good ones.)
                 const int64_t cpuNow = threadCpuNs();
                 // The driver waits for the GPU in the swap or in any draw call
                 // (galaxy90: 71% of the time in the swap in IceVolcano, 0.6% in
                 // OceanPhantomCave), so count all time neither spent working
                 // nor asleep for pacing.
                 const double pics = sizeFresh * 1e9 / span, asleep = sizeSleep / span, waiting = 1.0 - asleep - (cpuNow - sizeCpu0) / span;
-                const bool low = heatLevel == 0 && pics < 28.0 && waiting > 0.25 && asleep < 0.10;
+                // (It was "under 28": a level at 28.4 with no time asleep stayed
+                // there, TransformationEx and 70 s of the Observatory's.)
+                const bool low = heatLevel == 0 && pics < 29.3 && waiting > 0.25 && asleep < 0.10;
                 // Perhaps room for the next size up: the loop's part of a
                 // period, grown with the number of pixels, still fits.
                 bool high = false;
-                if (sizeAt > sizeHeatMin && pics >= 29.0 && swapEnd >= sizeBlockedNs[sizeAt - 1] && (!sizeForHeat || heatSmooth == 0 || heatSmooth <= heatHi - 1.5)) {
+                if (sizeAt > sizeHeatMin && pics >= 29.0 && swapEnd >= sizeBlockedNs[sizeAt - 1] && (!(sizeForHeat || !oldGuard) || heatSmooth == 0 || heatSmooth <= heatHi - 1.5)) {
                     const double more = (double)(sizes[sizeAt - 1].width * sizes[sizeAt - 1].height) / (sizes[sizeAt].width * sizes[sizeAt].height);
                     high = mayGrow && (1.0 - asleep) * more < 0.85;
                 }
                 sizeLow = low ? sizeLow + 1 : 0;
-                sizeHigh = high ? sizeHigh + 1 : 0;
+                sizeHigh = high ? sizeHigh + 1 : std::max(0, sizeHigh - 2);
                 size_t want = sizeAt;
-                if (sizeLow >= (justRose ? 1 : 2) && sizeAt + 1 < sizes.size()) {
-                    want = sizeAt + 1;
+                if (sizeLow >= 2 && sizeAt + 1 < sizes.size()) {
+                    want = sizeAt + (pics < 24.0 && sizeAt + 2 < sizes.size() ? 2 : 1);
                     sizeFails[sizeAt] = justRose ? std::min(sizeFails[sizeAt] + 1, 3) : 0;
                     sizeBlockedNs[sizeAt] = swapEnd + (30000000000ll << sizeFails[sizeAt]);
                     sizeRoseNs = 0;
-                } else if (sizeHigh >= 5) {
+                } else if (sizeHigh >= 10) {
                     want = sizeAt - 1;
                     sizeRoseNs = swapEnd;
                 }

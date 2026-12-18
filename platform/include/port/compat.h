@@ -241,6 +241,10 @@ void port_menu_target(const void* who, const void* pane, float x, float y, int o
 void port_menu_free(void);  // a map is up: the pointer moves freely there
 int port_menu_is_free(void);
 void port_menu_question(void);  // a question with Yes and No is up
+// The heat guard's last step before fewer pictures: the simple glow (Beach
+// Bowl, Loopdeeloop) is left out.  Looks only.
+void port_glow_off_set(int off);
+int port_glow_off(void);
 int port_menu_is_question(void);
 int port_menu_targets(PortMenuTarget* out, int max);  // those of the last tenth of a second
 // The star bits the pointer could pick up, reported by the game each update
