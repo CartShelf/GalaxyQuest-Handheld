@@ -1,0 +1,33 @@
+{
+  "version": 4,
+  "name": "smgalaxy.zip",
+  "items": [
+    "Super Mario Galaxy (GalaxyQuest).sh",
+    "smgalaxy"
+  ],
+  "items_opt": [],
+  "attr": {
+    "title": "Super Mario Galaxy (GalaxyQuest)",
+    "porter": [
+      "CartShelf"
+    ],
+    "desc": "Unofficial native version of Super Mario Galaxy for handhelds, built from GalaxyQuest and the Petari decompilation. Needs your own game disc.",
+    "desc_md": null,
+    "inst": "Copy an RVZ file of your own Super Mario Galaxy disc to ports/smgalaxy/disc. The first start converts it on the device.",
+    "inst_md": null,
+    "genres": [
+      "platformer"
+    ],
+    "image": null,
+    "rtr": false,
+    "exp": false,
+    "runtime": [],
+    "store": [],
+    "availability": "paid",
+    "reqs": [],
+    "arch": [
+      "aarch64"
+    ],
+    "min_glibc": "2.30"
+  }
+}

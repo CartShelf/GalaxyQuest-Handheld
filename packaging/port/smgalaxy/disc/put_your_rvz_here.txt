@@ -1,0 +1,5 @@
+Put an RVZ file of your own Super Mario Galaxy disc in this folder, then start
+the game. The first start converts it on the handheld.
+
+An ISO or WBFS file has to become an RVZ first: on a PC, open Dolphin,
+right-click the game, choose Convert File and pick the format RVZ.

@@ -20,10 +20,21 @@ under the GNU General Public License version 3 or later with the GCC Runtime
 Library Exception, version 3.1.
   https://www.gnu.org/licenses/gcc-exception-3.1.html
 
-Ideas, but no code, came from Producdevity's galaxy-linux-arm-port and
-Starlet (both GPL-3.0).
-  https://github.com/Producdevity/galaxy-linux-arm-port
+convert/galaxy-convert.aarch64.so, which reads the disc image at the first
+start, is built from tools/handheld/native in the same source. It contains:
+
+- the RVZ and WIA reader of Starlet by Producdevity, unchanged, GPL-3.0:
+  LICENSE.txt
   https://github.com/Producdevity/starlet
+- the Zstandard decoder, Copyright (c) Meta Platforms, Inc. and affiliates,
+  BSD-3-Clause: LICENSE-Zstandard.txt
+  https://github.com/facebook/zstd
+- LLVM's C++ library, Apache-2.0 with LLVM exceptions: LICENSE-LLVM.txt
+  https://libcxx.llvm.org
+
+The game itself has no code from Starlet or from Producdevity's
+galaxy-linux-arm-port (both GPL-3.0), only ideas.
+  https://github.com/Producdevity/galaxy-linux-arm-port
 
 SDL2, OpenGL ES, EGL and the C library come from the device and are not
 included. No game data is included.

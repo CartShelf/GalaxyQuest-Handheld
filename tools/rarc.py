@@ -5,11 +5,19 @@ import os
 import struct
 
 _dll = None
-_dll_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cook', 'native', 'yaz0.dll')
-if os.path.exists(_dll_path):
-    _dll = ctypes.CDLL(_dll_path)
+
+
+def use_native(path):
+    """Decompresses with the yaz0_decode() of the shared library at `path`."""
+    global _dll
+    _dll = ctypes.CDLL(path)
     _dll.yaz0_decode.restype = ctypes.c_longlong
     _dll.yaz0_decode.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t]
+
+
+_dll_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cook', 'native', 'yaz0.dll')
+if os.path.exists(_dll_path):
+    use_native(_dll_path)
 
 
 def yaz0_decompress(data):
@@ -75,7 +83,8 @@ def rarc_list(data):
 
     def cstr(off):
         end = data.index(b'\0', str_off + off)
-        return data[str_off + off:end].decode('shift_jis', errors='replace')
+        # Any codec does: names are only compared and printed, and some handhelds' Python has no shift_jis.
+        return data[str_off + off:end].decode('latin-1')
 
     nodes = []
     for i in range(num_nodes):

@@ -24,7 +24,9 @@ This version exists because other people published their work. Thank you!
   leaving out work for models that are not drawn, and steering the ray and
   star ball with the D-pad. They were written anew for this code base, and
   no code was copied. Jumping straight to levels and replaying recorded
-  button presses for tests also follows Producdevity's advice.
+  button presses for tests also follows Producdevity's advice. The
+  handheld's converter reads disc images with Starlet's own disc reader
+  (GPL-3.0), unchanged.
 - **[Dolphin Emulator](https://github.com/dolphin-emu/dolphin)** by the
   Dolphin Emulator Project (GPL-2.0 or later): GalaxyQuest's renderer and
   sound mixer follow its documentation of the Wii's graphics and sound

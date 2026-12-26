@@ -22,7 +22,7 @@ def rarc_files(b):
     str_off += hdr
 
     def cstr(o):
-        return bytes(b[str_off + o:b.index(b'\0', str_off + o)]).decode('shift_jis', 'replace')
+        return bytes(b[str_off + o:b.index(b'\0', str_off + o)]).decode('latin-1')
 
     dirs = [(cstr(le32(b, hdr + dir_off + 16 * i + 4)), le16(b, hdr + dir_off + 16 * i + 0xA), le32(b, hdr + dir_off + 16 * i + 0xC))
             for i in range(ndirs)]

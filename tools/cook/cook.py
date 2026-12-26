@@ -14,8 +14,6 @@ lists, textures, sequences, ghost data) keep their original byte order.
 """
 import argparse
 import collections
-import concurrent.futures
-import multiprocessing
 import os
 import shutil
 import struct
@@ -161,8 +159,8 @@ def cook_rarc(data, stats, replace=None):
     return rarc_swap.swap_rarc(data, cook_file)
 
 
-def cook_archive(src, dst, stats, notes):
-    raw = open(src, 'rb').read()
+def cook_archive(src, raw, stats, notes):
+    """Converts an archive; src is its path, raw its bytes as on the disc."""
     data = bytearray(yaz0_decompress(raw))
     if data[:4] == b'AA_<':
         return cook_blob(src.replace('\\', '/'), data, stats)
@@ -180,16 +178,26 @@ def cook_archive(src, dst, stats, notes):
     return cook_rarc(data, stats, replace)
 
 
+def clear_warnings():
+    for mod in (j3d, lyt, jpa, jaudio):
+        del mod.warnings[:]
+
+
+def warnings():
+    return j3d.warnings + lyt.warnings + jpa.warnings + jaudio.warnings
+
+
 def process(job):
     src, dst, mode = job
     stats = collections.Counter()
     notes = []
-    for mod in (j3d, lyt, jpa, jaudio):
-        del mod.warnings[:]
+    clear_warnings()
     try:
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         if mode == 'archive':
-            out = cook_archive(src, dst, stats, notes)
+            with open(src, 'rb') as fh:
+                raw = fh.read()
+            out = cook_archive(src, raw, stats, notes)
         elif mode == 'file':
             out = cook_blob(src.replace('\\', '/'), bytearray(open(src, 'rb').read()), stats)
         elif mode == 'thp':
@@ -206,7 +214,7 @@ def process(job):
         os.replace(dst + '.tmp', dst)
     except Exception as e:  # report and continue with the other files
         return stats, notes, '%s: %r' % (src, e)
-    return stats, notes + j3d.warnings + lyt.warnings + jpa.warnings + jaudio.warnings, None
+    return stats, notes + warnings(), None
 
 
 def cook_dol_data(data_dir, out_dir):
@@ -215,7 +223,13 @@ def cook_dol_data(data_dir, out_dir):
     path = os.path.join(data_dir, 'sys', 'main.dol')
     if not os.path.isfile(path):
         return ['%s is missing: extract the whole disc (its sys/ and files/ folders)' % path]
-    dol = open(path, 'rb').read()
+    with open(path, 'rb') as fh:
+        dol = fh.read()
+    return cook_dol(dol, path, out_dir)
+
+
+def cook_dol(dol, path, out_dir):
+    """The same for the bytes of main.dol; path is only named in the errors."""
     out = {}
     archive = dol_data.find_error_archive(dol)
     if archive:
@@ -234,6 +248,18 @@ def cook_dol_data(data_dir, out_dir):
     return [] if found else ['%s: the error message archive or a table was not found (not Super Mario Galaxy?)' % path]
 
 
+def job_mode(name):
+    """How the disc file `name` is converted: see process()."""
+    ext = os.path.splitext(name)[1].lower()
+    if ext in ('.arc', '.szs'):
+        return 'archive'
+    if ext in ('.bcsv', '.tbl', '.ast'):
+        return 'file'
+    if ext == '.thp':
+        return 'thp'
+    return 'copy'
+
+
 def plan(data_dir, out_dir, args):
     jobs = []
     files = os.path.join(data_dir, 'files')
@@ -250,16 +276,7 @@ def plan(data_dir, out_dir, args):
             if args.only and args.only.lower() not in relp.lower():
                 continue
             dst = os.path.join(out_dir, 'files', relp)
-            ext = os.path.splitext(n)[1].lower()
-            if ext in ('.arc', '.szs'):
-                mode = 'archive'
-            elif ext in ('.bcsv', '.tbl', '.ast'):
-                mode = 'file'
-            elif ext == '.thp':
-                mode = 'thp'
-            else:
-                mode = 'copy'
-            jobs.append((src, dst, mode))
+            jobs.append((src, dst, job_mode(n)))
     return jobs
 
 
@@ -270,6 +287,11 @@ def convert(data_dir, out_dir, jobs=None, only=None, no_audio=False,
     progress(completed, total) is called in the parent process, never in
     the conversion workers. A nonzero return means files were not converted.
     """
+    # Only needed here: the converter on the handheld uses the rest of this
+    # module, on Pythons that may have been built without these two.
+    import concurrent.futures
+    import multiprocessing
+
     args = argparse.Namespace(data_dir=data_dir, out_dir=out_dir,
                               jobs=jobs or os.cpu_count(), only=only,
                               no_audio=no_audio, with_movies=with_movies)

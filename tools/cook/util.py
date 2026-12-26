@@ -1,5 +1,9 @@
 """Byte-order helpers for converting big-endian game data in place."""
+import array
 import struct
+
+# Python promises no element sizes for array; these are the ones that fit.
+_ARRAY_CODE = {array.array(code).itemsize: code for code in 'LIH'}
 
 
 def u16(b, o):
@@ -21,6 +25,10 @@ def s32(b, o):
 def _swap_block(chunk, width):
     """Byte-swaps a bytes-like chunk made of `width`-byte elements."""
     n = len(chunk) // width
+    if n > 16 and width in _ARRAY_CODE:  # the same, faster and without a Python number per element
+        words = array.array(_ARRAY_CODE[width], bytes(chunk[:n * width]))
+        words.byteswap()
+        return words.tobytes()
     code = 'H' if width == 2 else 'I'
     return struct.pack('<%d%s' % (n, code), *struct.unpack('>%d%s' % (n, code), bytes(chunk[:n * width])))
 

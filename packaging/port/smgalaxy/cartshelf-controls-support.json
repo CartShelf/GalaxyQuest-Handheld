@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "file": "cartshelf-controls.json",
+  "holds": ["aim_face", "aim_dpad", "camera_dpad", "collect_star_bits"],
+  "pointer_speed": {"min": 50, "max": 200, "step": 10, "default": 100}
+}

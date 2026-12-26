@@ -1,0 +1,5 @@
+{
+  "title": "Super Mario Galaxy (GalaxyQuest)",
+  "game_files": ["data/sys/fst.bin|disc/*.rvz|disc/*.wia|.converting/complete"],
+  "what": "An RVZ file of your own Super Mario Galaxy disc, in the disc folder. The first start converts it on the handheld."
+}

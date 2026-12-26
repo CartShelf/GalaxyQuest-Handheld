@@ -29,7 +29,8 @@ def entries(b):
 
     def cstr(o):
         end = b.index(b'\0', str_off + o)
-        return bytes(b[str_off + o:end]).decode('shift_jis', errors='replace')
+        # Any codec does: names are only compared and printed, and some handhelds' Python has no shift_jis.
+        return bytes(b[str_off + o:end]).decode('latin-1')
 
     dirs = []
     for i in range(ndirs):

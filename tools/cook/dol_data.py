@@ -39,7 +39,7 @@ def find_error_archive(dol):
         if 0x40 <= size <= len(dol) - pos:
             try:
                 names = [p.lower().split('/', 1)[-1] for p, _ in rarc_list(dol[pos:pos + size])]
-            except Exception:  # not an archive after all
+            except (ValueError, IndexError, struct.error, RecursionError):  # not an archive after all
                 names = []
             if ERROR_WINDOW in names:
                 return bytes(dol[pos:pos + size])

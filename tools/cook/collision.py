@@ -14,6 +14,8 @@ copied from the nearest original triangle.
 Everything here reads and writes the disc's big-endian formats; the regular
 conversion (kcl.swap_kcl, bcsv.swap) runs on the result.
 """
+import array
+import ctypes
 import math
 import struct
 
@@ -23,6 +25,20 @@ FROM_MODEL = {
     'ObjectData/FullMoonPlanet.arc': 'fullmoonplanet',
     'ObjectData/HeavensDoorBlackHolePlanet.arc': 'heavensdoorblackholeplanet',
 }
+
+
+_native = None
+
+
+def use_native(library):
+    """Finds the prisms of an octree cell with gq_prisms_in_cube() of a loaded
+    library (tools/handheld/native). It gives the same answers as
+    _prism_box(), which is more than half of all the work of a conversion."""
+    global _native
+    _native = library.gq_prisms_in_cube
+    double, pointer = ctypes.c_double, ctypes.c_void_p
+    _native.restype = ctypes.c_int
+    _native.argtypes = [pointer] + [double] * 5 + [pointer, ctypes.c_int, pointer]
 
 
 # ---------------------------------------------------------------------------
@@ -312,10 +328,23 @@ def build_kcl(tris, thickness, max_per_leaf=16, min_width=32):
             lists.append(key)
         return ('leaf', list_index[key])
 
+    if _native:
+        flat = array.array('d', [v for t, n in zip(shapes, normals_of) for p in t + (n,) for v in p])
+        flat_at = flat.buffer_info()[0]
+
+    def reaching(members, center, half):
+        """Those of `members` whose prism reaches the cube."""
+        if not _native:
+            return [m for m in members if _prism_box(shapes[m], normals_of[m], thickness, center, (half, half, half))]
+        given = array.array('i', members)
+        found = array.array('i', given)
+        count = _native(flat_at, thickness, center[0], center[1], center[2], half, given.buffer_info()[0], len(given), found.buffer_info()[0])
+        return found[:count]
+
     def cell(x, y, z, width, members):
         half = width / 2.0 + 1.0  # a unit to spare for rounding
         center = (origin[0] + x + width / 2.0, origin[1] + y + width / 2.0, origin[2] + z + width / 2.0)
-        inside = [m for m in members if _prism_box(shapes[m], normals_of[m], thickness, center, (half, half, half))]
+        inside = reaching(members, center, half)
         if len(inside) <= max_per_leaf or width <= min_width:
             return leaf(inside)
         block = len(blocks)

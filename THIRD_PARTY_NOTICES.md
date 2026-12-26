@@ -12,6 +12,9 @@ all allow them to be shared inside a GPL-3.0 program.
 | GalaxyQuest Handheld's own changes (`platform/sp/` and the changes in the second commit) | whole repository | GPL-3.0-or-later |
 | GalaxyQuest 0.1.12 by bigmak94 | `platform/`, `tools/`, `cmake/`, `docs/`, build files | The Unlicense |
 | Dolphin Emulator code in two GalaxyQuest files | `platform/src/gx/gl_shadergen.cpp`, `platform/src/audio/dsp_mixer.cpp` | GPL-2.0-or-later |
+| Starlet's disc reader by Producdevity, unchanged, in the handheld converter | `tools/handheld/native/starlet/` | GPL-3.0 |
+| Zstandard's decoder, in the handheld converter | `tools/handheld/native/zstd/` | BSD-3-Clause |
+| libc++ and libc++abi from LLVM, linked into the handheld converter | not in the repository | Apache-2.0 with LLVM exceptions ([text](LICENSES/LLVM-libcxx.txt)) |
 | Petari by the SMGCommunity | `decomp/` | CC0 1.0 |
 | bluedroid code in Petari's Bluetooth library (not in the handheld program) | `decomp/src/RVL_SDK/bte/` | Apache-2.0 |
 | AMD FidelityFX CAS, Inter, OpenXR loader, NDK app glue (VR version only) | `platform/src/xr/`, `platform/android/` | MIT, OFL-1.1, Apache-2.0 |
@@ -47,13 +50,25 @@ behaviour that Dolphin documents. GalaxyQuest's PC converter uses DolphinTool,
 a separate program that GalaxyQuest's own installer bundles; this repository
 does not include it.
 
+## Starlet's disc reader and Zstandard
+
+The converter that runs on the handheld (`tools/handheld/`) is a program of
+its own beside `galaxy.aarch64`. It reads RVZ and WIA images with the disc
+reader of [Starlet](https://github.com/Producdevity/starlet) by Producdevity,
+licensed under GPL-3.0 ([text](tools/handheld/native/starlet/LICENSE)); the
+commit is in [its README](tools/handheld/native/README.md). Starlet in turn
+uses [Zstandard](https://github.com/facebook/zstd), Copyright (c) Meta
+Platforms, Inc. and affiliates, BSD-3-Clause
+([text](tools/handheld/native/zstd/LICENSE)).
+
 ## Producdevity's galaxy-linux-arm-port and Starlet
 
-Not included. GalaxyQuest Handheld took ideas from Producdevity's
+Apart from the converter's disc reader above, not included: the game program
+has no code from them. GalaxyQuest Handheld took ideas from Producdevity's
 galaxy-linux-arm-port and Starlet (both GPL-3.0,
 https://github.com/Producdevity/galaxy-linux-arm-port,
 https://github.com/Producdevity/starlet) and wrote them anew: see
-[CREDITS.md](CREDITS.md). No code was copied. A comparison of this repository
+[CREDITS.md](CREDITS.md). A comparison of this repository
 with both (2026-12-17, lines and 20-token runs) found only shared API calls,
 SDK function names and standard tables.
 

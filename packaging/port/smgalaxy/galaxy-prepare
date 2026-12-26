@@ -1,0 +1,15 @@
+#!/bin/bash
+# Run by PortMaster's patcher screen at the first start: converts the disc.
+# The patcher shows what this prints. GALAXY_DISC_DIRS: more folders to look
+# for the disc image in, one per line.
+cd "$(dirname "$0")" || exit 1
+mapfile -t folders <<< "$GALAXY_DISC_DIRS"
+set -o pipefail
+python3 -B -X pycache_prefix=/nonexistent convert/convert.py "$PWD" "${folders[@]}" 2>&1 | tee convert.log
+result=$?
+if [ $result != 0 ]; then
+  message=$(sed -n 's/^ERROR: //p' convert.log | tail -n 1)
+  echo "PATCH_FAIL_MSG:${message:-The game could not be converted. See smgalaxy/convert.log.}"
+  echo "Patching process failed!"
+fi
+exit $result

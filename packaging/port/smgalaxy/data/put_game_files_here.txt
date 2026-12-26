@@ -1,0 +1,3 @@
+The converted game goes here (the folders files and sys). The first start puts
+it here by itself when your disc's RVZ file is in the disc folder. If you
+converted the game on a PC, copy its files and sys folders here.

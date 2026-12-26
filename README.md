@@ -26,48 +26,50 @@ You need:
 
 - a handheld with [PortMaster](https://portmaster.games/). Tested only on the
   Anbernic RG SP with Knulli; other devices may not work
-- about 1.5 GB free on its SD card
-- a Windows PC with about 16 GB free, and a dump of your own Super Mario Galaxy disc (`.iso`, `.rvz`
-  or `.wbfs`). GalaxyQuest has tested the European and American discs
+- a dump of your own Super Mario Galaxy disc as an `.rvz` file. An `.iso` or
+  `.wbfs` has to become an `.rvz` first: on a PC, open
+  [Dolphin](https://dolphin-emu.org/), right-click the game, choose
+  **Convert File** and pick the format RVZ. The handheld cannot read those two
+  itself: they are encrypted with a key we may not include
+- room on its SD card for that file and about 1.5 GB more. The `.rvz` can be
+  deleted once the game starts
 
-### 1. Convert your game on the PC
-
-1. Download `GalaxyQuest-Installer-windows-x86_64.exe` from
-   [GalaxyQuest's latest release](https://github.com/bigmak94/GalaxyQuest/releases/latest) (tested with 0.1.12). No VR headset is
-   needed.
-2. Click into the address bar of the folder you saved it in, type `cmd` and
-   press Enter.
-3. Run this with your own paths. The output folder must not exist yet:
-
-```bash
-GalaxyQuest-Installer-windows-x86_64.exe --convert-only "C:\path\to\your\game.iso" "C:\path\to\converted" --without-movies
-```
-
-When it has finished, `converted` holds a `files` and a `sys` folder. The
-movies are left out because they were not tested on a handheld; the game skips
-them. On macOS or Linux, extract the disc with Dolphin and use
-`GalaxyQuest-converter.zip` from the same release; its README explains how.
-
-### 2. Copy everything to the SD card
+### 1. Copy everything to the SD card
 
 1. Unzip `smgalaxy.zip` into the `ports` folder (on Knulli `roms/ports`, or
    `/userdata/roms/ports` over the network).
-2. Copy the converted `files` and `sys` folders into `ports/smgalaxy/data`.
-
-It should look like this:
+2. Copy your `.rvz` into `ports/smgalaxy/disc`. Any file name works. If it is
+   already in the `wii` ROM folder, leave it there: it is found there too.
 
 ```
 ports/
   Super Mario Galaxy (GalaxyQuest).sh
   smgalaxy/
     galaxy.aarch64
-    data/
-      files/
-      sys/
+    disc/
+      your game.rvz
 ```
 
 The zip also puts `README.md`, `gameinfo.xml` and `port.json` next to the
 `.sh` file. They do no harm, and you can delete them.
+
+### 2. Convert it on the handheld
+
+Start the game (see the next step for where it appears). The first start
+converts your disc, which usually takes 7 to 15 minutes. Plug the
+handheld in or start with a well charged battery. It happens only once. If it
+is interrupted, start the game again and it goes on where it stopped.
+
+What was tested: whole conversions on an Anbernic RG35XX SP with Knulli
+(7 minutes, tested on the charger, 61.6 °C at the hottest), also after being
+stopped halfway. All 2,366 files were the same as those made on a PC. The
+`.rvz` for that was put together by our own tool from the files of a USA disc.
+Not tested yet: an `.rvz` made by Dolphin, discs from other regions, and other
+handhelds. If yours does not work, please open an
+[issue](https://github.com/CartShelf/GalaxyQuest-Handheld/issues).
+
+The movies are left out because they were not tested on a handheld; the game
+skips them.
 
 ### 3. Start it
 
@@ -80,6 +82,29 @@ come with the download and the title screen is up after about half a minute.
 Other devices build their own, which can take more than 10 minutes. You can play
 meanwhile, but the save-file screen is slow and some objects appear late.
 Later starts skip this.
+
+### Converting on a PC instead
+
+The way of the earlier versions still works, and needs no `.rvz`. You need a
+Windows PC with about 16 GB free, and about 1.5 GB on the SD card.
+
+1. Download `GalaxyQuest-Installer-windows-x86_64.exe` from
+   [GalaxyQuest's latest release](https://github.com/bigmak94/GalaxyQuest/releases/latest) (tested with 0.1.12). No VR headset is
+   needed.
+2. Click into the address bar of the folder you saved it in, type `cmd` and
+   press Enter.
+3. Run this with your own paths. It takes `.iso`, `.rvz` and `.wbfs`. The
+   output folder must not exist yet:
+
+```bash
+GalaxyQuest-Installer-windows-x86_64.exe --convert-only "C:\path\to\your\game.iso" "C:\path\to\converted" --without-movies
+```
+
+4. Copy the `files` and `sys` folders from `converted` into
+   `ports/smgalaxy/data`.
+
+On macOS or Linux, extract the disc with Dolphin and use
+`GalaxyQuest-converter.zip` from the same release; its README explains how.
 
 ### Controls
 
@@ -106,9 +131,14 @@ Mario, the right one the pointer. Nobody has tested this yet.
 
 ### If something goes wrong
 
-- **"Game files missing"**: `files` and `sys` are not directly inside
-  `smgalaxy/data`.
-- **"Not converted yet"**: the files came straight from the disc. Do step 1.
+- **"No disc image found"**: there is no `.rvz` in `smgalaxy/disc`.
+- **"cannot be converted on the handheld"**: the file is an `.iso` or `.wbfs`.
+  Turn it into an `.rvz` with Dolphin first.
+- **"already has a files folder"**: `smgalaxy/data` holds part of a game.
+  Delete the `files` and `sys` folders in it and start again.
+- **"Letting the device cool down"**: it goes on by itself.
+- **The conversion fails**: open an issue with `convert.log` from
+  `ports/smgalaxy`.
 - **Slower when warm**: the game draws fewer pictures while the device is hot.
 - Anything else: open an [issue](https://github.com/CartShelf/GalaxyQuest-Handheld/issues) with your device, its system and
   the files `log.txt` and `galaxy.log` from `ports/smgalaxy`.
@@ -118,7 +148,7 @@ Your saves are in `ports/smgalaxy/save`.
 ### Updating
 
 Unzip the new `smgalaxy.zip` over the old one. Your `data` and `save` folders
-stay as they are.
+stay as they are, and nothing is converted again.
 
 **Please update from v0.1.0.** In a long session it could stop on a black
 screen after many levels, and saving might have failed after that.
@@ -153,6 +183,11 @@ ninja -C build-sp
 
 The program is `build-sp/galaxy.aarch64`. A speed profile recorded on the
 device (`-DGALAXY_PGO=<file>.profdata`) makes it a little faster.
+
+The part that converts the disc on the handheld is in `tools/handheld/`:
+`tools/handheld/native/build.sh` builds its native half, and
+`tools/tests/test_handheld_convert.py` tests it with a made-up disc.
+`tools/package_port.py` puts `smgalaxy.zip` together.
 
 The Quest build files and the documents in `docs/` come from GalaxyQuest and
 describe the VR version. They were not tested here.
